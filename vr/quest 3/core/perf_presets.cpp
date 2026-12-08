@@ -16,6 +16,29 @@ const PerfPreset kPresets[] = {
 };
 // clang-format on
 
+// Numeric values for enum-typed settings. Lichii's LoadString parses these with std::stoll, so a
+// symbolic string ("fsr", "normal", ...) throws and silently falls back to the setting's default.
+// Each value is the enumerator's position in its declaration in Lichii's common/settings_enums.h.
+// VERIFY against the Lichii revision being built; the yuzu/Eden lineage orders them like this:
+//   ScalingFilter { NearestNeighbor, Bilinear, Bicubic, Gaussian, ScaleForce, Fsr, ... }
+//   GpuAccuracy   { Normal, High, Extreme }
+//   AntiAliasing  { None, Fxaa, Smaa }
+//   AstcDecodeMode{ Cpu, Gpu, CpuAsynchronous }
+//   VSyncMode     { Immediate, Mailbox, Fifo, FifoRelaxed }
+//   ResolutionSetup { Res1_4X, Res1_2X, Res3_4X, Res1X, ... }  (index, NOT a scale label)
+namespace enum_value {
+constexpr const char* kScalingBilinear = "1";
+constexpr const char* kScalingFsr = "5";
+constexpr const char* kGpuAccuracyNormal = "0";
+constexpr const char* kAntiAliasingNone = "0";
+constexpr const char* kAstcCpu = "0";
+constexpr const char* kAstcGpu = "1";
+constexpr const char* kVSyncImmediate = "0";
+constexpr const char* kRes1_2X = "1";  // 0.5x   (index 0 is Res1_4X = 0.25x)
+constexpr const char* kRes3_4X = "2";  // 0.75x
+constexpr const char* kRes1X = "3";    // 1x
+}  // namespace enum_value
+
 std::string Lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
     return s;
@@ -34,20 +57,20 @@ PresetId DefaultPresetForModel(const std::string& model) {
 
 SettingsMap ToEmulatorSettings(const PerfPreset& p) {
     SettingsMap s;
-    const char* res = p.res_scale <= 0.5f ? "0"    // 0.5x
-                    : p.res_scale <= 0.75f ? "1"   // 0.75x
-                    : "2";                          // 1x
+    const char* res = p.res_scale <= 0.5f ? enum_value::kRes1_2X     // 0.5x
+                    : p.res_scale <= 0.75f ? enum_value::kRes3_4X    // 0.75x
+                    : enum_value::kRes1X;                            // 1x
     s["resolution_setup"] = res;
-    s["scaling_filter"] = p.fsr_upscale ? "fsr" : "bilinear";
+    s["scaling_filter"] = p.fsr_upscale ? enum_value::kScalingFsr : enum_value::kScalingBilinear;
     s["use_asynchronous_shaders"] = p.async_shaders ? "true" : "false";
     s["use_disk_shader_cache"] = p.disk_shader_cache ? "true" : "false";
     s["use_fast_gpu_time"] = p.fast_gpu_time ? "true" : "false";
-    s["accelerate_astc"] = p.gpu_astc_decode ? "true" : "false";
+    s["accelerate_astc"] = p.gpu_astc_decode ? enum_value::kAstcGpu : enum_value::kAstcCpu;
     s["enable_audio_stretching"] = p.audio_stretch ? "true" : "false";
-    s["gpu_accuracy"] = "normal";      // "high" is far too slow on a phone-class GPU
-    s["anti_aliasing"] = "none";
+    s["gpu_accuracy"] = enum_value::kGpuAccuracyNormal;  // High is far too slow on a phone-class GPU
+    s["anti_aliasing"] = enum_value::kAntiAliasingNone;
     s["max_anisotropy"] = p.id == PresetId::Potato ? "0" : "1";
-    s["use_vsync"] = "false";          // the headset compositor paces frames, not the emulator
+    s["use_vsync"] = enum_value::kVSyncImmediate;  // the headset compositor paces frames, not the emulator
     return s;
 }
 

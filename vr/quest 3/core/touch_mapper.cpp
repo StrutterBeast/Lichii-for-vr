@@ -21,6 +21,14 @@ bool TouchMapper::Trigger(bool& latched, float v) const {
     return latched;
 }
 
+void TouchMapper::ResetMenuState() {
+    menu_was_down_ = false;
+    menu_chord_used_ = false;
+    menu_down_s_ = 0.0;
+    plus_until_s_ = -1.0;
+    y_was_down_in_shift_ = false;
+}
+
 TouchMapOutput TouchMapper::Map(const TouchState& t, double now_s) {
     TouchMapOutput out;
     SwitchPadState& p = out.pad;

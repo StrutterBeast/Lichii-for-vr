@@ -28,9 +28,23 @@ public:
     virtual void GetDeviceCreateInfo(VkPhysicalDevice pd, VkDeviceCreateInfo& out) = 0;
     // Called once the shared objects exist. Lichii must use these instead of making its own.
     virtual void AdoptVulkan(const SharedVulkan& vk) = 0;
-    // Queue access is shared with Lichii's render thread.
+    // Called before the XR layer destroys the shared VkDevice/VkInstance, whenever AdoptVulkan
+    // has run (normal shutdown AND a failed Init after adoption). Lichii must stop using and
+    // destroy everything built on those handles (render thread, swapchain-less targets, pools,
+    // pipelines), then forget them. The XR layer destroys the device right after this returns.
+    // Must be safe to call more than once. Not called if AdoptVulkan never ran.
+    virtual void ReleaseVulkan() = 0;
+    // Queue access is shared with Lichii's render thread. LockQueue guards the one shared
+    // queue (vkQueueSubmit on it).
     virtual void LockQueue() = 0;
     virtual void UnlockQueue() = 0;
+    // vkDeviceWaitIdle needs EVERY queue of the device externally synchronized, not just the
+    // shared one. Acquire every lock that guards a queue of the shared device (the shared queue
+    // plus any extra queues Lichii creates: async compute, transfer, present...) in one fixed
+    // order, so no renderer thread can submit while the XR layer waits for the device to idle.
+    // Never call from code that already holds LockQueue (the locks are not recursive).
+    virtual void LockDeviceQueues() = 0;
+    virtual void UnlockDeviceQueues() = 0;
 
     // --- Video --------------------------------------------------------------------------------
     // Record commands that copy/scale the newest finished game frame into `dst`
@@ -38,23 +52,14 @@ public:
     // The FSR upscale, when enabled, happens here: game frame (low res) -> dst (screen res).
     virtual bool RecordPresent(VkCommandBuffer cmd, VkImage dst, uint32_t w, uint32_t h) = 0;
     virtual double LastGameFrameMs() = 0;
-    // Blocks until the emulator's renderer has stopped producing frames AND every queued
-    // present/surface write has completed. Called (after SetPaused(true)) right before
-    // xrEndSession, which forbids any further writes to the session's surfaces.
-    virtual void WaitForPresentIdle() = 0;
 
     // --- Input / output -----------------------------------------------------------------------
     virtual void SetPadState(int player, const SwitchPadState& s) = 0;
     virtual void GetRumble(int player, float& low, float& high) = 0;
-    // Sets/clears only the port's own pause reason; a user pause must survive it.
     virtual void SetPaused(bool paused) = 0;
 
     // --- Settings -----------------------------------------------------------------------------
-    // Called from the XR thread: must only queue the values, never write the emulator's
-    // settings directly (the renderer reads them concurrently).
     virtual void ApplySettings(const SettingsMap& s) = 0;
-    // Called from the emulator's renderer thread at a frame boundary; applies what was queued.
-    virtual void ApplyPendingSettings() = 0;
     // If false, resolution changes from the governor are saved and applied on next boot.
     virtual bool SupportsLiveResolutionChange() = 0;
 };

@@ -7,7 +7,8 @@ ModeResult InputModeManager::Update(const ModeInputs& in) {
 
     if (!started_) {
         started_ = true;
-        mode_ = in.gamepad_connected ? PlayMode::Flat : PlayMode::VR;
+        // An explicit lock made before the first update wins over the startup default.
+        if (!locked_) mode_ = in.gamepad_connected ? PlayMode::Flat : PlayMode::VR;
         last_switch_s_ = in.now_s;
         r.changed = true;
         r.reason = ModeReason::Startup;
@@ -40,7 +41,10 @@ ModeResult InputModeManager::Update(const ModeInputs& in) {
     }
 
     r.mode = mode_;
-    r.pause_requested = (mode_ == PlayMode::Flat && !in.gamepad_connected && !in.touch_tracked) ||
+    // Flat is driven only by the gamepad: with it gone there is nothing to play with, even if a
+    // Touch controller is tracked (a locked Flat mode never falls back to VR). Reconnecting
+    // clears the request. VR needs a Touch controller or a gamepad.
+    r.pause_requested = (mode_ == PlayMode::Flat && !in.gamepad_connected) ||
                         (mode_ == PlayMode::VR && !in.touch_tracked && !in.gamepad_connected);
     return r;
 }

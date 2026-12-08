@@ -4,6 +4,7 @@
 //  * Pick up the Touch controllers (they move, or you touch a button/trigger/thumbrest) -> VR.
 //  * Press anything on a connected gamepad -> Flat.
 //  * Gamepad unplugged while in Flat -> VR if Touch is tracked, otherwise pause and wait.
+//    (If Flat is locked it never falls back: it pauses until the gamepad returns.)
 //  * A short dwell time stops the mode flapping if both are used at once.
 #pragma once
 

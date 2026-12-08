@@ -43,6 +43,29 @@ static int TestModes() {
     in.now_s = 5; in.touch_tracked = false;
     CHECK(m.Update(in).pause_requested);
 
+    // Locked Flat, gamepad gone while Touch is tracked: stay Flat and pause; reconnect resumes.
+    InputModeManager m4;
+    m4.Lock(PlayMode::Flat);
+    ModeInputs in4; in4.gamepad_connected = true; in4.touch_tracked = true;
+    CHECK(m4.Update(in4).mode == PlayMode::Flat);
+    in4.now_s = 5; in4.gamepad_connected = false;
+    r = m4.Update(in4);
+    CHECK(r.mode == PlayMode::Flat && r.pause_requested);
+    in4.now_s = 6; in4.gamepad_connected = true;
+    CHECK(!m4.Update(in4).pause_requested);
+
+    // A lock made before the first update survives the startup default.
+    InputModeManager m3;
+    m3.Lock(PlayMode::VR);
+    ModeInputs in3; in3.gamepad_connected = true; in3.touch_tracked = true;
+    CHECK(m3.Update(in3).mode == PlayMode::VR);
+    in3.now_s = 5; in3.gamepad_activity = true;  // locked: gamepad use must not flip it
+    CHECK(m3.Update(in3).mode == PlayMode::VR);
+    InputModeManager m3b;
+    m3b.Lock(PlayMode::Flat);
+    ModeInputs in3b; in3b.touch_tracked = true;  // no gamepad
+    CHECK(m3b.Update(in3b).mode == PlayMode::Flat);
+
     // No gamepad at startup -> VR.
     InputModeManager m2;
     ModeInputs in2; in2.touch_tracked = true;
@@ -104,12 +127,60 @@ static int TestMapper() {
     return 0;
 }
 
+static int TestMenuReset() {
+    // Menu goes down, then the host loses focus: the release is never observed.
+    TouchMapper tm;
+    TouchState u;
+    u.left.tracked = u.right.tracked = true;
+    u.left.menu = true;  tm.Map(u, 0.0);
+    tm.ResetMenuState();  // host left focused VR
+    // Back at t=10: a fresh quick tap must produce a + pulse, not an instant shift.
+    u.left.menu = true;  tm.Map(u, 10.0);
+    u.left.menu = false; auto tap = tm.Map(u, 10.1);
+    CHECK(tap.pad.Has(BTN_PLUS));
+
+    // Uninterrupted gestures keep their timing: a hold past menu_hold_s is a shift (no +).
+    TouchMapper tm2;
+    TouchState h;
+    h.left.tracked = h.right.tracked = true;
+    h.left.menu = true;  tm2.Map(h, 0.0);
+    h.left.stick_y = 1.0f;
+    CHECK(tm2.Map(h, 0.5).pad.Has(BTN_DUP));
+    h.left.menu = false; h.left.stick_y = 0.0f;
+    CHECK(!tm2.Map(h, 0.6).pad.Has(BTN_PLUS));
+    return 0;
+}
+
 static int TestPerf() {
     CHECK(DefaultPresetForModel("Quest 2") == PresetId::Potato);
     CHECK(DefaultPresetForModel("Quest 3S") == PresetId::Low);
     CHECK(DefaultPresetForModel("Quest 3") == PresetId::Balanced);
     auto s = ToEmulatorSettings(GetPreset(PresetId::Potato));
-    CHECK(s["resolution_setup"] == "0" && s["scaling_filter"] == "fsr");
+    CHECK(s["resolution_setup"] == "1" && s["scaling_filter"] == "5");  // 0.5x, Fsr
+
+    // Enum-typed keys must be pure integers (LoadString uses std::stoll), never words.
+    const char* enum_keys[] = {"resolution_setup", "scaling_filter", "gpu_accuracy",
+                               "anti_aliasing", "accelerate_astc", "use_vsync", "max_anisotropy"};
+    for (PresetId id : {PresetId::Potato, PresetId::Low, PresetId::Balanced, PresetId::High}) {
+        auto m = ToEmulatorSettings(GetPreset(id));
+        for (const char* k : enum_keys) {
+            const std::string& v = m[k];
+            CHECK(!v.empty() && v.find_first_not_of("0123456789") == std::string::npos);
+        }
+        // Booleans stay textual.
+        for (const char* k : {"use_asynchronous_shaders", "use_disk_shader_cache",
+                              "use_fast_gpu_time", "enable_audio_stretching"})
+            CHECK(m[k] == "true" || m[k] == "false");
+        CHECK(m["gpu_accuracy"] == "0" && m["anti_aliasing"] == "0" && m["use_vsync"] == "0");
+    }
+    // resolution_setup is a ResolutionSetup index: 1 = 0.5x, 2 = 0.75x, 3 = 1x.
+    CHECK(ToEmulatorSettings(GetPreset(PresetId::Low))["resolution_setup"] == "2");
+    CHECK(ToEmulatorSettings(GetPreset(PresetId::Balanced))["resolution_setup"] == "3");
+    CHECK(ToEmulatorSettings(GetPreset(PresetId::High))["resolution_setup"] == "3");
+    // FSR presets and non-FSR presets must pick different filters.
+    CHECK(ToEmulatorSettings(GetPreset(PresetId::Potato))["scaling_filter"] == "5");
+    CHECK(ToEmulatorSettings(GetPreset(PresetId::Balanced))["scaling_filter"] == "1");
+    CHECK(ToEmulatorSettings(GetPreset(PresetId::Balanced))["accelerate_astc"] == "1");
 
     PerfGovernor g(PresetId::Balanced, PresetId::Balanced, 30.0);
     double t = 0;
@@ -126,7 +197,7 @@ static int TestPerf() {
 }
 
 int main() {
-    if (TestModes() || TestMapper() || TestPerf()) return 1;
+    if (TestModes() || TestMapper() || TestMenuReset() || TestPerf()) return 1;
     std::printf("all %d checks passed\n", g_checks);
     return 0;
 }

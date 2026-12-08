@@ -3,10 +3,7 @@
 // Copy it into Lichii's Android JNI folder (src/android/app/src/main/jni/ in the Eden layout)
 // and fill in the TODOs against the exact Lichii revision you are building.
 #include <atomic>
-#include <cstdint>
 #include <mutex>
-#include <set>
-#include <string>
 #include "emu_bridge.h"
 
 namespace lq {
@@ -41,8 +38,23 @@ public:
         vk_ = vk;
     }
 
+    void ReleaseVulkan() override {
+        // TODO: stop Lichii's render thread and destroy every Vulkan object it created on
+        // vk_.device (the XR layer destroys the device itself right after this returns), then
+        // drop the handles so nothing can touch them. Idempotent.
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        vk_ = SharedVulkan{};
+    }
+
     void LockQueue() override { queue_mutex_.lock(); }      // TODO: share Lichii's queue mutex
     void UnlockQueue() override { queue_mutex_.unlock(); }
+
+    void LockDeviceQueues() override {
+        // TODO: also lock every other queue Lichii's renderer submits to on vk.device (async
+        // compute / transfer queues), always in the same order, after queue_mutex_.
+        queue_mutex_.lock();
+    }
+    void UnlockDeviceQueues() override { queue_mutex_.unlock(); }  // TODO: reverse order
 
     bool RecordPresent(VkCommandBuffer cmd, VkImage dst, uint32_t w, uint32_t h) override {
         // TODO: hook Lichii's presentation step (where it would normally blit to the
@@ -55,13 +67,6 @@ public:
     double LastGameFrameMs() override {
         // TODO: Lichii's perf stats (core's PerfStats, "game FPS") -> ms per game frame.
         return last_frame_ms_.load();
-    }
-
-    void WaitForPresentIdle() override {
-        // TODO: block until Lichii's render/present thread has acknowledged the pause (it must
-        // not start another frame) and its queued presents are complete: wait on the present
-        // fence / drain its present queue, with a timeout so a hung renderer can't wedge the
-        // session. Do this on Lichii's side, not just by pausing the CPU threads.
     }
 
     void SetPadState(int player, const SwitchPadState& s) override {
@@ -77,91 +82,32 @@ public:
         low = high = 0.0f;
     }
 
-    // Pause reasons live in ONE shared mask (put it in Lichii's session/emulation state, next to
-    // whatever its own pause button toggles). The port only ever sets/clears its own bit, and
-    // emulation resumes only when no reason is left, so a user pause made while the port was
-    // paused (or the other way round) survives the headset regaining focus.
-    enum PauseReason : uint32_t { PAUSE_PORT = 1u << 0, PAUSE_USER = 1u << 1 };
-
-    void SetPaused(bool paused) override {  // port reason only; called from the XR thread
-        if (paused) {
-            if (!(pause_reasons_.fetch_or(PAUSE_PORT) & PAUSE_PORT) && !was_paused_) {
-                was_paused_ = true;
-                // TODO: call Lichii's pause (what its Android pause button calls).
-            }
-        } else {
-            const uint32_t before = pause_reasons_.fetch_and(~uint32_t{PAUSE_PORT});
-            if ((before & PAUSE_PORT) && (before & ~uint32_t{PAUSE_PORT}) == 0) {
-                was_paused_ = false;
-                // TODO: call Lichii's unpause. Only reached when no other reason remains.
-            }
-        }
+    // The port owns exactly one pause request (this flag). SetPaused(true) raises it,
+    // SetPaused(false) releases only it; emulation resumes only if no OTHER pause reason (the
+    // user's own pause, Lichii's menus, ...) remains. XrApp releases it when the host stops, so
+    // it can never outlive the port.
+    void SetPaused(bool paused) override {
+        if (paused == paused_) return;
+        paused_ = paused;
+        // TODO: call Lichii's pause/unpause (what its Android pause button calls).
     }
 
-    // TODO: call this from Lichii's own pause/resume button so the user reason is recorded in
-    // the same mask. Not part of EmuBridge: it is driven from Lichii's side.
-    void SetUserPaused(bool paused) {
-        if (paused) {
-            pause_reasons_.fetch_or(PAUSE_USER);
-        } else {
-            const uint32_t before = pause_reasons_.fetch_and(~uint32_t{PAUSE_USER});
-            if ((before & PAUSE_USER) && (before & ~uint32_t{PAUSE_USER}) == 0) {
-                was_paused_ = false;
-                // TODO: call Lichii's unpause.
-            }
-        }
-    }
-
-    // Runs on the XR thread, so it must NOT touch Settings::values (the GPU/renderer threads
-    // read those without synchronisation). It only records the request.
     void ApplySettings(const SettingsMap& s) override {
-        std::lock_guard lock(settings_mutex_);
-        for (const auto& [key, value] : s) {
-            if (IsBootOnly(key) && emulation_running_.load()) boot_settings_[key] = value;
-            else live_settings_[key] = value;  // before boot nothing is rendering yet
-        }
-        // TODO: persist boot_settings_ to Lichii's config so the next boot picks them up.
-        // TODO: verify every key against Lichii's common/settings.h first.
+        // TODO: write each key into Lichii's Settings::values and save. Verify every key name
+        // in core/perf_presets.cpp against Lichii's common/settings.h first.
+        // Pass each value to the setting's LoadString(). Values are already in the form it
+        // expects: enum-typed keys are NUMERIC ("5"), only Boolean keys are "true"/"false".
+        // Do not translate or re-stringify enum values here.
+        (void)s;
     }
-
-    // TODO: call this from Lichii's renderer thread at a frame boundary (e.g. right before it
-    // starts recording the next frame), i.e. the one place that is already synchronised with
-    // the GPU thread. Writes the queued values into Settings::values and saves.
-    void ApplyPendingSettings() override {
-        SettingsMap batch;
-        {
-            std::lock_guard lock(settings_mutex_);
-            batch.swap(live_settings_);
-        }
-        for (const auto& [key, value] : batch) {
-            (void)key; (void)value;
-            // TODO: Settings::values.<key>.LoadString(value) for each key.
-        }
-    }
-
-    // TODO: Lichii sets this true once emulation has started and false when it stops.
-    void SetEmulationRunning(bool running) { emulation_running_.store(running); }
 
     bool SupportsLiveResolutionChange() override { return false; }  // TODO: true if it is
 
 private:
-    // Read by the GPU thread while the game runs (gpu_clock timestamps, shader/cache setup,
-    // resolution), so they are never changed live: they wait for the next boot.
-    static bool IsBootOnly(const std::string& key) {
-        static const std::set<std::string> k{"use_fast_gpu_time", "resolution_setup",
-                                             "use_disk_shader_cache", "gpu_accuracy"};
-        return k.count(key) != 0;
-    }
-
     SharedVulkan vk_;
     std::mutex queue_mutex_;
     std::atomic<double> last_frame_ms_{33.3};
-    std::atomic<uint32_t> pause_reasons_{0};
-    bool was_paused_ = false;  // whether Lichii's pause is currently applied
-    std::mutex settings_mutex_;
-    SettingsMap live_settings_;
-    SettingsMap boot_settings_;
-    std::atomic<bool> emulation_running_{false};
+    bool paused_ = false;
 };
 
 EmuBridge* GetLichiiBridge() {

@@ -41,6 +41,8 @@ PresetId DefaultPresetForModel(const std::string& model);
 
 // Settings Lichii understands. Key names follow the yuzu/Eden lineage Lichii is built on.
 // VERIFY each key against Lichii's src/common/settings.h before shipping.
+// Values are strings parsed by Lichii's Setting::LoadString: enum-typed settings take their
+// NUMERIC enumerator value ("5", not "fsr"); only Boolean settings take "true"/"false".
 using SettingsMap = std::map<std::string, std::string>;
 SettingsMap ToEmulatorSettings(const PerfPreset& p);
 

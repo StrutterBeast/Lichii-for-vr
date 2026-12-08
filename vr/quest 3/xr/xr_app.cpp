@@ -41,6 +41,8 @@ XrQuaternionf YawOnly(const XrQuaternionf& q) {
 float Len(V3 v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 
 constexpr ScreenPlacement kFlatScreen{3.0f, 3.2f, -0.15f};  // big cinema screen for gamepad play
+constexpr int kMaxSubmitFailures = 30;                    // ~0.4 s at 72 Hz, then give up
+constexpr uint64_t kFenceTimeoutNs = 1'000'000'000;       // 1 s
 constexpr ScreenPlacement kVrScreen{1.5f, 1.5f, -0.10f};    // closer screen while holding Touch
 
 XrPerfSettingsLevelEXT ToXr(XrPerfLevel l) {
@@ -58,16 +60,45 @@ XrApp::XrApp(JavaVM* vm, jobject activity, EmuBridge* emu, PresetId start)
     : vm_(vm), activity_(activity), emu_(emu), governor_(start, start), applied_preset_(start) {}
 
 XrApp::~XrApp() {
-    DestroyScreenSwapchain();
+    DestroyScreenTarget(scr_);
     if (vk_.device) {
-        for (auto f : fences_) vkDestroyFence(vk_.device, f, nullptr);
+        WaitDeviceIdle();
         if (cmd_pool_) vkDestroyCommandPool(vk_.device, cmd_pool_, nullptr);
+        cmd_pool_ = VK_NULL_HANDLE;
     }
     if (set_) xrDestroyActionSet(set_);
     if (local_space_) xrDestroySpace(local_space_);
     if (view_space_) xrDestroySpace(view_space_);
     if (session_) xrDestroySession(session_);
+    // The port is gone: drop its pause request (no-op if already released by Run()).
+    emu_->SetPaused(false);
+    // The session no longer uses the device, so the Vulkan objects can go now.
+    DestroyVulkan();
     if (instance_) xrDestroyInstance(instance_);
+}
+
+void XrApp::WaitDeviceIdle() {
+    if (!vk_.device) return;
+    // vkDeviceWaitIdle requires external synchronization of all the device's queues. Hold the
+    // emulator's locks so its render thread cannot submit while we wait.
+    emu_->LockDeviceQueues();
+    vkDeviceWaitIdle(vk_.device);
+    emu_->UnlockDeviceQueues();
+}
+
+// Tears down the Vulkan instance/device the XR runtime created for us. Handles whatever stage
+// InitVulkan reached: nothing, instance only, instance + device, or fully adopted by Lichii.
+void XrApp::DestroyVulkan() {
+    WaitDeviceIdle();
+    // Lichii must drop (and destroy) everything built on these handles before they die, so it
+    // never retains a destroyed VkDevice/VkInstance/VkQueue.
+    if (vulkan_adopted_) {
+        emu_->ReleaseVulkan();
+        vulkan_adopted_ = false;
+    }
+    if (vk_.device) vkDestroyDevice(vk_.device, nullptr);
+    if (vk_.instance) vkDestroyInstance(vk_.instance, nullptr);
+    vk_ = SharedVulkan{};
 }
 
 // ---- init ------------------------------------------------------------------------------------
@@ -153,8 +184,12 @@ bool XrApp::InitVulkan() {
     xici.pfnGetInstanceProcAddr = &vkGetInstanceProcAddr;
     xici.vulkanCreateInfo = &ici;
     VkResult vr = VK_SUCCESS;
-    XR_CHECK(create_inst(instance_, &xici, &vk_.instance, &vr));
+    // Create into locals: on failure the outputs are unspecified, and only a successfully
+    // created instance/device may ever reach vk_ (and so be destroyed by DestroyVulkan).
+    VkInstance new_instance = VK_NULL_HANDLE;
+    XR_CHECK(create_inst(instance_, &xici, &new_instance, &vr));
     if (vr != VK_SUCCESS) return false;
+    vk_.instance = new_instance;  // from here on, ~XrApp destroys it if a later step fails
 
     XrVulkanGraphicsDeviceGetInfoKHR gi{XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR};
     gi.systemId = system_;
@@ -176,10 +211,13 @@ bool XrApp::InitVulkan() {
     xdci.pfnGetInstanceProcAddr = &vkGetInstanceProcAddr;
     xdci.vulkanPhysicalDevice = vk_.physical_device;
     xdci.vulkanCreateInfo = &dci;
-    XR_CHECK(create_dev(instance_, &xdci, &vk_.device, &vr));
+    VkDevice new_device = VK_NULL_HANDLE;
+    XR_CHECK(create_dev(instance_, &xdci, &new_device, &vr));
     if (vr != VK_SUCCESS) return false;
+    vk_.device = new_device;
     vkGetDeviceQueue(vk_.device, vk_.queue_family, vk_.queue_index, &vk_.queue);
 
+    vulkan_adopted_ = true;  // set first: ReleaseVulkan must run even if adoption half-completes
     emu_->AdoptVulkan(vk_);
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -208,7 +246,7 @@ bool XrApp::InitSession() {
     XR_CHECK(xrCreateReferenceSpace(session_, &rs, &view_space_));
 
     const PerfPreset& p = GetPreset(applied_preset_);
-    return CreateScreenSwapchain(p.screen_tex_w, p.screen_tex_h);
+    return CreateScreenTarget(p.screen_tex_w, p.screen_tex_h, scr_);
 }
 
 bool XrApp::InitActions() {
@@ -292,7 +330,15 @@ bool XrApp::InitActions() {
     return true;
 }
 
-bool XrApp::CreateScreenSwapchain(int w, int h) {
+bool XrApp::CreateScreenTarget(int w, int h, ScreenTarget& t) {
+    t = ScreenTarget{};
+    auto fail = [&](const char* what) {
+        LOGE("screen target %dx%d: %s failed", w, h, what);
+        DestroyScreenTarget(t);
+        t = ScreenTarget{};
+        return false;
+    };
+
     uint32_t n = 0;
     xrEnumerateSwapchainFormats(session_, 0, &n, nullptr);
     std::vector<int64_t> fmts(n);
@@ -309,39 +355,62 @@ bool XrApp::CreateScreenSwapchain(int w, int h) {
     ci.faceCount = 1;
     ci.arraySize = 1;
     ci.mipCount = 1;
-    XR_CHECK(xrCreateSwapchain(session_, &ci, &screen_));
-    screen_w_ = w;
-    screen_h_ = h;
+    if (XR_FAILED(xrCreateSwapchain(session_, &ci, &t.swapchain))) {
+        t.swapchain = XR_NULL_HANDLE;
+        return fail("xrCreateSwapchain");
+    }
+    t.w = w;
+    t.h = h;
 
-    xrEnumerateSwapchainImages(screen_, 0, &n, nullptr);
-    screen_images_.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
-    XR_CHECK(xrEnumerateSwapchainImages(
-        screen_, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(screen_images_.data())));
+    xrEnumerateSwapchainImages(t.swapchain, 0, &n, nullptr);
+    t.images.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+    if (n == 0 || XR_FAILED(xrEnumerateSwapchainImages(
+                      t.swapchain, n, &n,
+                      reinterpret_cast<XrSwapchainImageBaseHeader*>(t.images.data()))))
+        return fail("xrEnumerateSwapchainImages");
 
-    cmds_.resize(n);
+    t.cmds.resize(n, VK_NULL_HANDLE);
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = cmd_pool_;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = n;
-    if (vkAllocateCommandBuffers(vk_.device, &cai, cmds_.data()) != VK_SUCCESS) return false;
-    fences_.resize(n);
+    if (vkAllocateCommandBuffers(vk_.device, &cai, t.cmds.data()) != VK_SUCCESS) {
+        t.cmds.clear();  // nothing was allocated
+        return fail("vkAllocateCommandBuffers");
+    }
+    t.fences.resize(n, VK_NULL_HANDLE);
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    for (auto& f : fences_) vkCreateFence(vk_.device, &fci, nullptr, &f);
+    for (auto& f : t.fences)
+        if (vkCreateFence(vk_.device, &fci, nullptr, &f) != VK_SUCCESS) return fail("vkCreateFence");
     return true;
 }
 
-void XrApp::DestroyScreenSwapchain() {
-    if (!screen_) return;
-    vkDeviceWaitIdle(vk_.device);
-    for (auto f : fences_) vkDestroyFence(vk_.device, f, nullptr);
-    fences_.clear();
-    if (!cmds_.empty())
-        vkFreeCommandBuffers(vk_.device, cmd_pool_, static_cast<uint32_t>(cmds_.size()),
-                             cmds_.data());
-    cmds_.clear();
-    xrDestroySwapchain(screen_);
-    screen_ = XR_NULL_HANDLE;
+void XrApp::DestroyScreenTarget(ScreenTarget& t) {
+    if (!t.swapchain && t.cmds.empty() && t.fences.empty()) return;
+    WaitDeviceIdle();  // work from earlier frames may still reference these objects
+    for (auto f : t.fences) if (f) vkDestroyFence(vk_.device, f, nullptr);
+    t.fences.clear();
+    if (!t.cmds.empty())
+        vkFreeCommandBuffers(vk_.device, cmd_pool_, static_cast<uint32_t>(t.cmds.size()),
+                             t.cmds.data());
+    t.cmds.clear();
+    if (t.swapchain) xrDestroySwapchain(t.swapchain);
+    t = ScreenTarget{};
+}
+
+// Builds the wanted screen size and only then retires the current one, so a failed rebuild
+// leaves the working screen in place. Callers retry later (see Frame) while the sizes differ.
+bool XrApp::TryResizeScreen() {
+    if (want_screen_w_ == scr_.w && want_screen_h_ == scr_.h) return true;
+    ScreenTarget fresh;
+    if (!CreateScreenTarget(want_screen_w_, want_screen_h_, fresh)) {
+        next_screen_retry_s_ = (last_s_ - start_s_) + 1.0;  // back off, keep the old screen
+        return false;
+    }
+    std::swap(scr_, fresh);
+    DestroyScreenTarget(fresh);  // `fresh` now holds the previous screen
+    return true;
 }
 
 void XrApp::ApplyPreset(PresetId id, bool boot) {
@@ -355,10 +424,11 @@ void XrApp::ApplyPreset(PresetId id, bool boot) {
         pfn_perf_level_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, ToXr(p.cpu_level));
         pfn_perf_level_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, ToXr(p.gpu_level));
     }
-    if (!boot && (p.screen_tex_w != screen_w_ || p.screen_tex_h != screen_h_)) {
-        DestroyScreenSwapchain();
-        CreateScreenSwapchain(p.screen_tex_w, p.screen_tex_h);
-    }
+    // The wanted size is remembered even if the rebuild fails: the old screen keeps rendering
+    // and Frame() retries until it matches, so a transient failure is never forgotten.
+    want_screen_w_ = p.screen_tex_w;
+    want_screen_h_ = p.screen_tex_h;
+    if (!boot) TryResizeScreen();
     applied_preset_ = id;
     LOGI("preset -> %s", p.name);
 }
@@ -374,22 +444,11 @@ void XrApp::Run() {
         }
         Frame();
     }
-    if (session_running_) EndSessionSafely();
-}
-
-// OpenXR: nothing may write to the session's Android surfaces once xrEndSession runs.
-// So pause the emulator first and wait until its in-flight presentation has finished;
-// pausing alone does not prove a queued present is done.
-void XrApp::EndSessionSafely() {
-    emu_->SetPaused(true);
-    emu_->WaitForPresentIdle();  // returns only once the renderer is stopped and idle
-    if (vk_.device != VK_NULL_HANDLE && vk_.queue != VK_NULL_HANDLE) {
-        // Our own screen-layer submits on the shared queue.
-        emu_->LockQueue();
-        vkQueueWaitIdle(vk_.queue);
-        emu_->UnlockQueue();
-    }
-    xrEndSession(session_);
+    if (session_running_) xrEndSession(session_);
+    // The host is done (exit requested, or EXITING / LOSS_PENDING): release the pause request
+    // the port raised, so it cannot outlive the port. Whether emulation then actually resumes
+    // is Lichii's call (it stays paused if any other pause reason remains).
+    emu_->SetPaused(false);
 }
 
 void XrApp::PollEvents() {
@@ -406,7 +465,7 @@ void XrApp::PollEvents() {
                     ApplyPreset(applied_preset_, false);  // refresh/perf need a live session
                 }
             } else if (state_ == XR_SESSION_STATE_STOPPING) {
-                EndSessionSafely();
+                xrEndSession(session_);
                 session_running_ = false;
             } else if (state_ == XR_SESSION_STATE_EXITING ||
                        state_ == XR_SESSION_STATE_LOSS_PENDING) {
@@ -523,6 +582,10 @@ void XrApp::Frame() {
     last_s_ = now;
     const double t = now - start_s_;
 
+    // A failed screen rebuild left the old screen in use: retry until the sizes match.
+    if ((want_screen_w_ != scr_.w || want_screen_h_ != scr_.h) && t >= next_screen_retry_s_)
+        TryResizeScreen();
+
     // ---- settings from the Java UI -----------------------------------------------------------
     if (int m = pending_user_max_.exchange(-1); m >= 0) governor_.SetUserMax(static_cast<PresetId>(m));
     if (int l = pending_mode_lock_.exchange(-2); l != -2) {
@@ -571,6 +634,7 @@ void XrApp::Frame() {
         // Leaving VR: release every Touch-driven button so nothing sticks.
         // In Flat mode Lichii's normal Android gamepad input drives player 1.
         emu_->SetPadState(0, SwitchPadState{});
+        mapper_.ResetMenuState();  // Menu edges while unmapped are never seen
         Rumble(0, 0);
         Rumble(1, 0);
         pad_neutral_sent_ = true;
@@ -585,69 +649,36 @@ void XrApp::Frame() {
 
     std::vector<XrCompositionLayerBaseHeader*> layers;
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    if (fs.shouldRender) {
+    if (fs.shouldRender && scr_.swapchain) {
         uint32_t idx = 0;
         XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wi.timeout = XR_INFINITE_DURATION;
-        if (XR_OK(xrAcquireSwapchainImage(screen_, &acq, &idx)) &&
-            XR_OK(xrWaitSwapchainImage(screen_, &wi))) {
-            VkCommandBuffer cmd = cmds_[idx];
-            vkWaitForFences(vk_.device, 1, &fences_[idx], VK_TRUE, UINT64_MAX);
-            vkResetFences(vk_.device, 1, &fences_[idx]);
-            vkResetCommandBuffer(cmd, 0);
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkBeginCommandBuffer(cmd, &bi);
+        if (XR_OK(xrAcquireSwapchainImage(scr_.swapchain, &acq, &idx)) &&
+            XR_OK(xrWaitSwapchainImage(scr_.swapchain, &wi))) {
+            const bool ok = idx < scr_.cmds.size() && RecordAndSubmitScreen(idx);
 
-            VkImage img = screen_images_[idx].image;
-            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = img;
-            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-
-            if (emu_->RecordPresent(cmd, img, screen_w_, screen_h_)) {
-                have_frame_ = true;
-            } else {
-                // No game frame yet (booting): show black instead of garbage.
-                VkClearColorValue black{{0, 0, 0, 1}};
-                vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
-                                     &b.subresourceRange);
-            }
-
-            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
-                                 nullptr, 1, &b);
-            vkEndCommandBuffer(cmd);
-
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &cmd;
-            emu_->LockQueue();
-            vkQueueSubmit(vk_.queue, 1, &si, fences_[idx]);
-            emu_->UnlockQueue();
-
+            // The acquired image must always be released, submitted or not.
             XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(screen_, &rel);
+            xrReleaseSwapchainImage(scr_.swapchain, &rel);
 
-            const ScreenPlacement& sp = modes_.Mode() == PlayMode::Flat ? kFlatScreen : kVrScreen;
-            quad.space = local_space_;
-            quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            quad.subImage.swapchain = screen_;
-            quad.subImage.imageRect = {{0, 0}, {screen_w_, screen_h_}};
-            quad.pose = screen_pose_;
-            quad.size = {sp.width_m, sp.width_m * 9.0f / 16.0f};
-            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad));
+            if (ok) {
+                submit_failures_ = 0;
+                const ScreenPlacement& sp =
+                    modes_.Mode() == PlayMode::Flat ? kFlatScreen : kVrScreen;
+                quad.space = local_space_;
+                quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                quad.subImage.swapchain = scr_.swapchain;
+                quad.subImage.imageRect = {{0, 0}, {scr_.w, scr_.h}};
+                quad.pose = screen_pose_;
+                quad.size = {sp.width_m, sp.width_m * 9.0f / 16.0f};
+                layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad));
+            } else if (++submit_failures_ >= kMaxSubmitFailures) {
+                // Persistent failure: stop the frame loop instead of spinning (nativeStop can
+                // then join this thread).
+                LOGE("screen submission failed %d frames in a row; stopping", submit_failures_);
+                exit_requested_ = true;
+            }
         }
     }
 
@@ -657,6 +688,83 @@ void XrApp::Frame() {
     fe.layerCount = static_cast<uint32_t>(layers.size());
     fe.layers = layers.data();
     xrEndFrame(session_, &fe);
+}
+
+// Records the newest game frame into screen image `idx` and submits it. Returns true only if the
+// work was submitted (so the image holds a frame and the image's fence will be signalled).
+bool XrApp::RecordAndSubmitScreen(uint32_t idx) {
+    VkCommandBuffer cmd = scr_.cmds[idx];
+    VkFence fence = scr_.fences[idx];
+
+    // Bounded wait: an unsignalled fence must never hang the loop (nativeStop joins this thread).
+    const VkResult wr = vkWaitForFences(vk_.device, 1, &fence, VK_TRUE, kFenceTimeoutNs);
+    if (wr != VK_SUCCESS) {
+        LOGE("vkWaitForFences failed: %d", wr);
+        if (wr == VK_ERROR_DEVICE_LOST) exit_requested_ = true;
+        return false;
+    }
+    // The fence stays signalled until just before the submit, so every early return below
+    // leaves it in a state later frames can wait on.
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+
+    VkImage img = scr_.images[idx].image;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+
+    if (emu_->RecordPresent(cmd, img, scr_.w, scr_.h)) {
+        have_frame_ = true;
+    } else {
+        // No game frame yet (booting): show black instead of garbage.
+        VkClearColorValue black{{0, 0, 0, 1}};
+        vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
+                             &b.subresourceRange);
+    }
+
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr,
+                         1, &b);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkResetFences(vk_.device, 1, &fence);
+    emu_->LockQueue();
+    const VkResult sr = vkQueueSubmit(vk_.queue, 1, &si, fence);
+    emu_->UnlockQueue();
+    if (sr == VK_SUCCESS) return true;
+
+    // Submission failed (e.g. recoverable out-of-memory) after the fence was reset: nothing
+    // will ever signal it, and the next use of this image would wait on it forever. Swap in a
+    // fresh, signalled fence.
+    LOGE("vkQueueSubmit failed: %d", sr);
+    vkDestroyFence(vk_.device, fence, nullptr);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    VkFence fresh = VK_NULL_HANDLE;
+    if (vkCreateFence(vk_.device, &fci, nullptr, &fresh) != VK_SUCCESS) {
+        scr_.fences[idx] = VK_NULL_HANDLE;
+        exit_requested_ = true;  // cannot make this image reusable: terminate the loop
+        return false;
+    }
+    scr_.fences[idx] = fresh;
+    if (sr == VK_ERROR_DEVICE_LOST) exit_requested_ = true;  // not recoverable
+    return false;
 }
 
 }  // namespace lq

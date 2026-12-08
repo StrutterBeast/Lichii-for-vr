@@ -28,18 +28,11 @@ import kotlin.math.abs
  */
 class QuestBridge(private val activity: Activity) : InputManager.InputDeviceListener {
 
-    /** Called on the main thread if the XR host ends on its own (EXITING, LOSS_PENDING). */
-    var onHostTerminated: (() -> Unit)? = null
-
     private val inputManager = activity.getSystemService(Context.INPUT_SERVICE) as InputManager
 
     fun start(): Boolean {
         val preset = nativeDefaultPreset(Build.MODEL ?: "")
-        instance = this
-        if (!nativeStart(activity, preset)) {
-            instance = null
-            return false
-        }
+        if (!nativeStart(activity, preset)) return false
         inputManager.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
         refreshGamepads()
         return true
@@ -48,12 +41,6 @@ class QuestBridge(private val activity: Activity) : InputManager.InputDeviceList
     fun stop() {
         inputManager.unregisterInputDeviceListener(this)
         nativeStop()
-        if (instance === this) instance = null
-    }
-
-    private fun handleHostTerminated() {
-        stop()  // joins the (already finished) native thread and frees the host
-        onHostTerminated?.invoke()  // let the activity fall back to its normal render path
     }
 
     /** 0 Potato, 1 Low, 2 Balanced, 3 High — the governor never goes above this. */
@@ -95,14 +82,6 @@ class QuestBridge(private val activity: Activity) : InputManager.InputDeviceList
 
     companion object {
         private const val OCULUS_VENDOR_ID = 0x2833
-
-        @Volatile private var instance: QuestBridge? = null
-
-        /** Called from native code on the XR thread; looked up by name, see quest-proguard-rules.pro. */
-        @JvmStatic fun onHostTerminated() {
-            val q = instance ?: return
-            Handler(Looper.getMainLooper()).post { q.handleHostTerminated() }
-        }
 
         init {
             System.loadLibrary("lichii_quest")

@@ -41,14 +41,26 @@ public:
 private:
     bool InitLoaderAndInstance();
     bool InitVulkan();
+    void DestroyVulkan();  // also safe on a partially initialized object
     bool InitSession();
     bool InitActions();
-    bool CreateScreenSwapchain(int w, int h);
-    void DestroyScreenSwapchain();
+    // The virtual screen: swapchain + per-image command buffers and fences, always replaced as
+    // one unit so a failed rebuild can never leave a half-initialized screen in use.
+    struct ScreenTarget {
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        int w = 0, h = 0;
+        std::vector<XrSwapchainImageVulkan2KHR> images;
+        std::vector<VkCommandBuffer> cmds;
+        std::vector<VkFence> fences;
+    };
+    bool CreateScreenTarget(int w, int h, ScreenTarget& out);  // on false, `out` is empty
+    void DestroyScreenTarget(ScreenTarget& t);                  // tolerates partial/empty
+    bool TryResizeScreen();   // builds the wanted size, swaps in on success, keeps old on failure
+    bool RecordAndSubmitScreen(uint32_t idx);
+    void WaitDeviceIdle();    // vkDeviceWaitIdle under the emulator's queue locks
     void ApplyPreset(PresetId id, bool boot);
 
     void PollEvents();
-    void EndSessionSafely();  // quiesce emulator output, then xrEndSession
     void Frame();
     void ReadTouch(XrTime t, double dt, TouchState& out, bool& any_activity, bool& tracked);
     void Recenter(XrTime t);
@@ -86,14 +98,14 @@ private:
 
     // vulkan (shared with Lichii)
     SharedVulkan vk_;
+    bool vulkan_adopted_ = false;  // emu_->AdoptVulkan has run; emu_->ReleaseVulkan is owed
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
-    std::vector<VkCommandBuffer> cmds_;
-    std::vector<VkFence> fences_;
 
     // screen
-    XrSwapchain screen_ = XR_NULL_HANDLE;
-    int screen_w_ = 0, screen_h_ = 0;
-    std::vector<XrSwapchainImageVulkan2KHR> screen_images_;
+    ScreenTarget scr_;
+    int want_screen_w_ = 0, want_screen_h_ = 0;  // size the applied preset asks for
+    double next_screen_retry_s_ = 0;
+    int submit_failures_ = 0;  // consecutive frames that produced no usable screen image
     XrPosef screen_pose_{{0, 0, 0, 1}, {0, 0, -2}};
     bool needs_recenter_ = true;
     bool have_frame_ = false;

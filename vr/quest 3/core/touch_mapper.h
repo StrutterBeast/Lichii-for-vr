@@ -60,6 +60,10 @@ public:
     const TouchMapperConfig& Config() const { return cfg_; }
     TouchMapperConfig& MutableConfig() { return cfg_; }
 
+    // Forget in-flight Menu gesture state (press time, chord, pending + pulse). Call when mapping
+    // stops (host unfocused / left VR) so edges missed meanwhile can't corrupt the next gesture.
+    void ResetMenuState();
+
     static Stick ApplyDeadzone(float x, float y, float dz);
 
 private:
