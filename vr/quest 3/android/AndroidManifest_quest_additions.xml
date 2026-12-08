@@ -1,0 +1,41 @@
+<!--
+  Merge these into Lichii's src/android/app/src/main/AndroidManifest.xml for the Quest build
+  (best as a separate "quest" product flavor so the phone build is untouched).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Headset only. -->
+    <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
+    <!-- Gamepads are optional: Touch controllers work alone. -->
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <!-- Khronos OpenXR loader (Meta supports the standard loader, 1.0.34+). -->
+    <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
+    <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
+    <queries>
+        <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
+        <intent>
+            <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
+        </intent>
+    </queries>
+
+    <application>
+        <!-- Quest 2 and newer. -->
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />
+
+        <!-- Add to Lichii's emulation activity (or launcher activity). -->
+        <activity
+            android:name="EMULATION_ACTIVITY_NAME_HERE"
+            android:screenOrientation="landscape"
+            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:resizeableActivity="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.oculus.intent.category.VR" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
