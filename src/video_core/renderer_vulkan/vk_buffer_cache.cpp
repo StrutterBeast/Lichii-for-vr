@@ -232,6 +232,10 @@ void Buffer::MarkUsageWhole(u64 now) noexcept {
                     tracker_dirty = false;
                 }
                 curr_whole_used = false;
+                last_tracked_offset[0] = ~u64{0};
+                last_tracked_offset[1] = ~u64{0};
+                last_tracked_size[0] = 0;
+                last_tracked_size[1] = 0;
                 if (prev_usage_tick != 0) {
                     if (prev_tracker_dirty) {
                         prev_tracker.Reset();
@@ -264,6 +268,10 @@ void Buffer::MarkUsageWhole(u64 now) noexcept {
                     }
                     prev_whole_used = curr_whole_used;
                     curr_whole_used = false;
+                    last_tracked_offset[0] = ~u64{0};
+                    last_tracked_offset[1] = ~u64{0};
+                    last_tracked_size[0] = 0;
+                    last_tracked_size[1] = 0;
                     prev_usage_tick = last_usage_tick;
                     prev_not_free_gpu_tick = arena->GpuTickFast();
                 }
@@ -840,6 +848,12 @@ void BufferCacheRuntime::TickFrame([[maybe_unused]] Common::SlotVector<Buffer>& 
 void BufferCacheRuntime::TickFrameRender() {
     if (render_uniform_pool) {
         render_uniform_pool->TickFrame();
+    }
+}
+
+void BufferCacheRuntime::ExtendRenderUniformsTick(u64 from_tick) noexcept {
+    if (render_uniform_pool) {
+        render_uniform_pool->ExtendTick(from_tick);
     }
 }
 

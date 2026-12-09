@@ -84,6 +84,7 @@
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_cache.h"
 #include "video_core/shader_handle_program.h"
+#include "video_core/texture_cache/clear_targets.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/textures/texture.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -3252,6 +3253,42 @@ bool RasterizerVulkan::TryUnlendClear(u32 layer_count) {
     if (!surface.Z && !surface.S && surface.RT < regs.rt.size() && regs.rt[surface.RT].depth > 1) {
         return lend(Lent::Volume);
     }
+    // Whole-surface zero colour clears on Switch 2 targets with no tiling padding mirror their
+    // zeros into overlapping storage buffers and guest memory in Clear(); GPURender does not own
+    // the buffer cache or guest memory, so lend them.
+    if (surface.R && surface.G && surface.B && surface.A && layer_count == 1 &&
+        surface.RT < regs.rt.size() && Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+        const auto& rt = regs.rt[surface.RT];
+        if (rt.Address() != 0 && rt.depth <= 1 &&
+            VideoCommon::ClearCoversTarget(regs, rt.width, rt.height)) {
+            const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(rt.format);
+            VkClearValue clear_value{};
+            if (!IsPixelFormatInteger(format)) {
+                std::memcpy(clear_value.color.float32, regs.clear_color.data(),
+                            regs.clear_color.size() * sizeof(f32));
+            } else if (!IsPixelFormatSignedInteger(format)) {
+                const size_t int_size = PixelComponentSizeBitsInteger(format);
+                for (size_t i = 0; i < 4; i++) {
+                    clear_value.color.uint32[i] =
+                        u32(f32(u64(int_size) << 1U) * regs.clear_color[i]);
+                }
+            } else {
+                const size_t int_size = PixelComponentSizeBitsInteger(format);
+                for (size_t i = 0; i < 4; i++) {
+                    clear_value.color.int32[i] =
+                        s32(f32(s64(int_size - 1) << 1) * (regs.clear_color[i] - 0.5f));
+                }
+            }
+            if (std::ranges::all_of(clear_value.color.uint32, [](u32 bits) { return bits == 0; })) {
+                const VideoCommon::ImageInfo info(rt, regs.anti_alias_samples_mode);
+                const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
+                if (VideoCommon::GuestBytesArePixels(info) &&
+                    gpu_memory->IsContinuousRange(rt.Address(), size)) {
+                    return lend(Lent::ZeroClear);
+                }
+            }
+        }
+    }
     if (const u64 verify_every = RenderVerifyEvery();
         verify_every != 0 && ++unlend_clear_candidates % verify_every == 0) {
         unlend_verify_clear = true;
@@ -3270,12 +3307,16 @@ bool RasterizerVulkan::TryUnlendClear(u32 layer_count) {
             .view = maxwell3d->render_view_writes->Pack(*maxwell3d, true),
             .layer_count = layer_count,
         };
-        // The packet raised the forwarded flags: GPURender consumes them on the view. Shaders
-        // stays: the back's next pipeline lookup consumes it (ShaderCache::RefreshStages), and a
-        // clear runs none, so dropping it kept the previous draw's shaders.
+        // The packet raised the forwarded flags: GPURender consumes them on the view. Shaders,
+        // VertexBuffers, VertexInput and ViewportSwizzles stay on the back: the next draw's
+        // pipeline lookup, BufferCache::UpdateVertexBuffers and SetVertexRepackLayout consume them
+        // there, and a clear runs none of those, so dropping them kept stale state.
         static const View::Flags taken = [] {
             View::Flags flags = View::Forwarded();
             flags.reset(VideoCommon::Dirty::Shaders);
+            flags.reset(VideoCommon::Dirty::VertexBuffers);
+            flags.reset(Dirty::VertexInput);
+            flags.reset(Dirty::ViewportSwizzles);
             return flags;
         }();
         maxwell3d->dirty.flags &= ~taken;
@@ -3305,6 +3346,12 @@ void RasterizerVulkan::PlayUnlentClear(UnlentClear& clear) {
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Clear};
     FlushWork();
     ClearImpl(view.regs, clear.layer_count);
+    // Played outside a lent call: the buffer cache and guest memory are not this thread's here.
+    if (std::exchange(pending_zero_clear, std::nullopt) &&
+        !std::exchange(unlent_zero_warned, true)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Unlent clear: storage buffers under a zero clear keep their bytes");
+    }
 }
 
 void RasterizerVulkan::Clear(u32 layer_count) {
@@ -3335,6 +3382,20 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     FlushWork();
     gpu_memory->FlushCaching();
     ClearImpl(maxwell3d->regs, layer_count);
+    ZeroBuffersUnderClear();
+}
+
+void RasterizerVulkan::ZeroBuffersUnderClear() {
+    // A render target clear lands in its image only. A game that zeroes memory it then reads as
+    // storage buffers through such a clear (XC3 S2E's DLSS scratch, behind a 1536x1408 target)
+    // would read stale bytes there: its upscaler kept stale history in the bottom rows.
+    // As a DMA clear (MaxwellDMA::Launch): the buffers over the range, then guest memory, so a
+    // buffer made or synced there later reads the zeros too.
+    if (const auto zero = std::exchange(pending_zero_clear, std::nullopt)) {
+        accelerate_dma.BufferClear(zero->first, zero->second / sizeof(u32), 0);
+        zero_clear_bytes.resize(zero->second);
+        gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+    }
 }
 
 void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
@@ -3514,6 +3575,30 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
                 Offset2D{.x = clear_rect.rect.offset.x + s32(clear_rect.rect.extent.width),
                          .y = clear_rect.rect.offset.y + s32(clear_rect.rect.extent.height)}};
             blit_image.ClearColor(framebuffer, color_mask, regs.clear_color, dst_region);
+        }
+        const auto& rt = regs.rt[regs.clear_surface.RT];
+        const bool zero_bits =
+            std::ranges::all_of(clear_value.color.uint32, [](u32 bits) { return bits == 0; });
+        // The image clear stops at the render area, which a smaller attachment bound with the
+        // target also narrows.
+        const bool whole_surface =
+            VideoCommon::ClearCoversTarget(regs, rt.width, rt.height) &&
+            VideoCommon::RenderAreaCoversTarget(render_area.width, render_area.height, rt.width,
+                                                rt.height, up_scale, down_shift) &&
+            clear_layers.count == 1 && framebuffer->Layers() == 1;
+        // Switch 2 titles only, as the buffer cache's other Switch 2 paths (g_nx2_ampere).
+        // Skip while host conditional rendering is active: the predicate lives on the GPU, so
+        // mirroring on the CPU / BufferClear would zero guest memory even if the clear is skipped.
+        if (color_full_channels && zero_bits && whole_surface && rt.Address() != 0 &&
+            !query_cache_runtime.IsHostConditionalRenderingSet() &&
+            Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+            const VideoCommon::ImageInfo info(rt, regs.anti_alias_samples_mode);
+            const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
+            // DMAClear and WriteBlockUnsafe translate the range as one span of device memory.
+            if (VideoCommon::GuestBytesArePixels(info) &&
+                gpu_memory->IsContinuousRange(rt.Address(), size)) {
+                pending_zero_clear.emplace(rt.Address(), size);
+            }
         }
     }
 
@@ -4633,6 +4718,7 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
                 }
             }
             if (clean && True(which & CacheType::QueryCache)) {
+                split.GuardPendingPayload(addr, size);
                 clean = !query_cache.page_filter.Any(addr, size);
             }
         }
@@ -5401,14 +5487,6 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
-    if (VideoCommon::GpuSplit::LendsToRender() &&
-        PostRenderOp(VideoCommon::GpuSplit::PostedOp::FlushCommands, [this, as_id, addr, size] {
-            std::scoped_lock lock{texture_cache.mutex};
-            texture_cache.UnmapGPUMemory(as_id, addr, size);
-        })) {
-        buffer_cache.UnmapGPUMemory(as_id, addr, size);
-        return;
-    }
     RENDER_LEND(ModifyGPUMemory(as_id, addr, size))
     {
         std::scoped_lock lock{texture_cache.mutex};
@@ -5501,6 +5579,9 @@ void RasterizerVulkan::KickPendingFences() {
 
 void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     using VideoCommon::GpuSplit;
+    if (addr != 0 && size != 0) {
+        GpuSplit::Get().GuardPendingPayload(addr, size);
+    }
     // EDEN_NX2_RENDER_POST_QUERY: SemiFlushRegion does nothing on pages no report was registered
     // on, and the back sees every mark: lent reports mark them with the back parked, posted ones
     // are marked by the back before they are posted. The filter is never cleared.
@@ -6439,6 +6520,9 @@ void RasterizerVulkan::TickFrameBackFull() {
 }
 
 void RasterizerVulkan::TickFrameBackLight() {
+    OnBackFrameBoundary();
+    buffer_cache_runtime.Nx2Slots().LandDone(
+        std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
     bool need_full = VideoCore::Nx2Debug::HasRequests();
     if (!need_full) {
         std::scoped_lock lock{buffer_cache.mutex};
@@ -6510,65 +6594,9 @@ bool RasterizerVulkan::HasDrawTransformFeedback() {
 bool RasterizerVulkan::AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
                                              const Tegra::Engines::Fermi2D::Surface& dst,
                                              const Tegra::Engines::Fermi2D::Config& copy_config) {
-    const bool back_lends = VideoCommon::GpuSplit::LendsToRender();
-    const u64 blit_gen = accepted_blits_gen.load(std::memory_order_acquire);
-    const u64 map_serial = gpu_memory != nullptr ? gpu_memory->MapSerial() : 0;
-    const GPUVAddr src_addr = src.Address();
-    const GPUVAddr dst_addr = dst.Address();
-    if (back_lends && maxwell3d != nullptr && gpu_memory != nullptr) {
-        bool cached_hit = false;
-        for (const auto& e : accepted_blits) {
-            if (e.gen == blit_gen && e.map_serial == map_serial && e.src_addr == src_addr &&
-                e.dst_addr == dst_addr && e.src_w == src.width && e.src_h == src.height &&
-                e.dst_w == dst.width && e.dst_h == dst.height &&
-                e.src_fmt == static_cast<u32>(src.format) &&
-                e.dst_fmt == static_cast<u32>(dst.format) &&
-                e.src_lin == static_cast<u8>(src.linear) &&
-                e.dst_lin == static_cast<u8>(dst.linear) &&
-                e.must_accel == copy_config.must_accelerate) {
-                cached_hit = true;
-                break;
-            }
-        }
-        if (cached_hit &&
-            PostRenderOp(VideoCommon::GpuSplit::PostedOp::FlushCommands,
-                         [this, src, dst, copy_config] {
-                             std::scoped_lock lock{texture_cache.mutex};
-                             if (!texture_cache.BlitImage(dst, src, copy_config)) [[unlikely]] {
-                                 accepted_blits_gen.fetch_add(1, std::memory_order_release);
-                                 static std::atomic<u32> warned{};
-                                 if (warned.fetch_add(1, std::memory_order_relaxed) < 8) {
-                                     LOG_WARNING(Render_Vulkan,
-                                                 "Posted AccelerateSurfaceCopy returned false");
-                                 }
-                             }
-                         })) {
-            return true;
-        }
-    }
-    const bool result = [&] {
-        RENDER_LEND_RESULT(AccelerateSurfaceCopy(src, dst, copy_config))
-        std::scoped_lock lock{texture_cache.mutex};
-        return texture_cache.BlitImage(dst, src, copy_config);
-    }();
-    if (result && back_lends && gpu_memory != nullptr) {
-        accepted_blits[accepted_blits_cursor++ & (accepted_blits.size() - 1)] = AcceptedBlitEntry{
-            .src_addr = src_addr,
-            .dst_addr = dst_addr,
-            .map_serial = map_serial,
-            .gen = blit_gen,
-            .src_w = src.width,
-            .src_h = src.height,
-            .dst_w = dst.width,
-            .dst_h = dst.height,
-            .src_fmt = static_cast<u32>(src.format),
-            .dst_fmt = static_cast<u32>(dst.format),
-            .src_lin = static_cast<u8>(src.linear),
-            .dst_lin = static_cast<u8>(dst.linear),
-            .must_accel = copy_config.must_accelerate,
-        };
-    }
-    return result;
+    RENDER_LEND_RESULT(AccelerateSurfaceCopy(src, dst, copy_config))
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.BlitImage(dst, src, copy_config);
 }
 
 bool RasterizerVulkan::UsesNvidiaDlss() const {
@@ -6928,43 +6956,6 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, scheduler{scheduler_} {}
 
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
-    if (VideoCommon::GpuSplit::LendsToRender()) {
-        auto& split = VideoCommon::GpuSplit::Get();
-        if (split.Posts(VideoCommon::GpuSplit::PostedOp::FlushCommands)) {
-            VideoCommon::CommandArena cmds;
-            bool cleared = false;
-            bool fallback_list = false;
-            u64 stamp = 0;
-            {
-                std::scoped_lock lock{buffer_cache.mutex};
-                const auto* const gpu_mem = buffer_cache.GpuMemory();
-                const auto cpu_dst = gpu_mem ? gpu_mem->GpuToCpuAddress(src_address) : std::nullopt;
-                const u64 bytes = amount * sizeof(u32);
-                if (!cpu_dst || !buffer_cache.IsRegionRegistered(*cpu_dst, bytes)) {
-                    return false;
-                }
-                if (buffer_cache.Nx2IsListPageRange(*cpu_dst, bytes)) {
-                    fallback_list = true;
-                } else {
-                    const BufferArena::Collect collect{cmds};
-                    const BufferArena::SideScope side;
-                    cleared = buffer_cache.DMAClear(src_address, amount, value);
-                    if (cleared) {
-                        stamp = buffer_cache.runtime.Arena().CloseCollected();
-                    }
-                }
-            }
-            if (!fallback_list) {
-                if (cleared) {
-                    split.PostOp(VideoCommon::GpuSplit::PostedOp::FlushCommands,
-                                 [this, cmds = std::move(cmds), stamp] {
-                                     buffer_cache.runtime.Arena().PlayCollected(cmds, stamp);
-                                 });
-                }
-                return cleared;
-            }
-        }
-    }
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
     std::scoped_lock lock{buffer_cache.mutex};
     buffer_cache.Nx2CollectListCopies(true);

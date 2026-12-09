@@ -429,6 +429,10 @@ public:
     /// GPURender: ticks the dedicated lock-free render-side uniform stream pool.
     void TickFrameRender();
 
+    /// GPURender: extends render_uniform_pool lifetimes allocated at or after `from_tick` when a
+    /// scheduler flush occurred between uniform resolution and draw/dispatch recording.
+    void ExtendRenderUniformsTick(u64 from_tick) noexcept;
+
     static constexpr size_t RenderInlineRingBytes = 16 * 1024 * 1024;
     static_assert((RenderInlineRingBytes & (RenderInlineRingBytes - 1)) == 0);
 

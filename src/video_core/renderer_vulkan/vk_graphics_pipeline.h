@@ -317,7 +317,7 @@ public:
             u32 size;
             u32 ring_offset;
         };
-        std::array<InlineCbufSlice, 3> inline_cbuf_slices;
+        std::array<InlineCbufSlice, 6> inline_cbuf_slices;
         u64 inline_ring_end{};
         u8 inline_cbuf_count{};
         /// The buffer commands, played on GPURender as the draw's stamp.
@@ -653,6 +653,7 @@ private:
         const Tegra::MemoryManager* memory{};
         size_t channel_id{};
         u64 host_serial{};
+        u64 map_serial{};
         u64 deletions{};
         u64 ext_cpu_serial{};
         u64 tracked_write_serial{};
