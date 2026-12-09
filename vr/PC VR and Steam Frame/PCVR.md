@@ -29,6 +29,17 @@ build's `com.oculus` intents and Meta-only extensions will not apply there.
 
 ## Build
 
+The PC VR port is delivered as a patch on top of the Lichii source tree. Apply it first: without it
+`LICHII_XR` and `src/lichii/xr` do not exist.
+
+```
+cd <lichii source root>
+git am /path/to/lichii-vr-all-in-one.patch      # or: git apply --index /path/to/lichii-vr-all-in-one.patch
+```
+
+`lichii-vr-all-in-one.patch` carries both the Quest port and this one, so use it on a tree that
+has neither. If the Quest port is already applied, apply only `lichii-pcvr-steamframe.patch`.
+
 You need the OpenXR loader development package:
 
 | Platform | Install |

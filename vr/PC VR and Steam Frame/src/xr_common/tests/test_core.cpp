@@ -43,6 +43,18 @@ static int TestModes() {
     in.now_s = 5; in.touch_tracked = false;
     CHECK(m.Update(in).pause_requested);
 
+    // A lock made before the first update survives the startup default.
+    InputModeManager m3;
+    m3.Lock(PlayMode::VR);
+    ModeInputs in3; in3.gamepad_connected = true; in3.touch_tracked = true;
+    CHECK(m3.Update(in3).mode == PlayMode::VR);
+    in3.now_s = 5; in3.gamepad_activity = true;
+    CHECK(m3.Update(in3).mode == PlayMode::VR);
+    InputModeManager m3b;
+    m3b.Lock(PlayMode::Flat);
+    ModeInputs in3b; in3b.touch_tracked = true;  // no gamepad
+    CHECK(m3b.Update(in3b).mode == PlayMode::Flat);
+
     // No gamepad at startup -> VR.
     InputModeManager m2;
     ModeInputs in2; in2.touch_tracked = true;

@@ -28,6 +28,7 @@ namespace lq {
 
 class XrDesktopApp;
 class DesktopBridge;
+struct SessionHooks;
 enum class PlayMode;
 
 class XrHost {
@@ -47,10 +48,13 @@ public:
     /// Game is running: start listening for physical gamepad input.
     void OnGameStarted();
     /// Game stopped (or failed to load): stop VR and restore settings. Safe to call repeatedly.
+    /// Waits at most a couple of seconds for the XR thread (a runtime call can hang); a thread
+    /// that will not exit is abandoned, so the desktop never freezes on it.
     void Stop();
 
-    /// From the status bar's perf sample (seconds per emulated frame).
-    void OnPerfStats(double frametime_s);
+    /// From the status bar's perf sample: seconds per emulated frame, and the emulation speed
+    /// (1.0 = real time), which tells real work apart from speed-limiter sleeps.
+    void OnPerfStats(double frametime_s, double emulation_speed);
     /// Called about once a second on the UI thread: refreshes "is a gamepad connected".
     void PollDevices();
 
@@ -63,6 +67,8 @@ private:
     std::unique_ptr<DesktopBridge> bridge_;
     std::unique_ptr<XrDesktopApp> app_;
     std::thread thread_;
+    std::shared_ptr<std::atomic<bool>> thread_done_;
+    std::shared_ptr<SessionHooks> session_hooks_;
     int callback_keys_[2] = {-1, -1};
 };
 

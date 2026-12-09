@@ -116,7 +116,8 @@ private:
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
     /// VR port: composites the frame for the OpenXR host and reads it back without stalling.
-    void RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers);
+    // Returns true if it recorded work for the VR host.
+    bool RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers);
 
     std::vector<Tegra::FramebufferConfig> applet_capture_layers;
     std::vector<Tegra::FramebufferConfig> screenshot_layer_scratch;
@@ -168,13 +169,15 @@ private:
     // VR port: frames for the OpenXR host. Each download buffer is published once the GPU tick
     // it was recorded on has finished, so the renderer never waits for a readback.
     struct XrReadback {
+        // One blit target per readback slot: a slot is only reused once its readback has been
+        // published, so the GPU can never still be copying out of an image that is redrawn.
+        Frame frame{};
         vk::Buffer buffer;
         u64 tick = 0;
         u32 width = 0;
         u32 height = 0;
         bool pending = false;
     };
-    Frame xr_frame{};
     std::array<XrReadback, 3> xr_readback{};
     size_t xr_next = 0;
 };

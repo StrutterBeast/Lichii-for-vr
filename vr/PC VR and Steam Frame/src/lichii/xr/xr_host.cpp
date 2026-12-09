@@ -12,6 +12,7 @@
 #include <string>
 
 #include "common/logging.h"
+#include "common/param_package.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -49,6 +50,19 @@ bool IsGamepadEngine(const std::string& engine) {
     return engine == "sdl" || engine == "joycon" || engine == "gcpad";
 }
 
+// Keyboard-only play: a keyboard counts as the "gamepad" while player 1 is actually mapped to it
+// (a keyboard device always exists, so its mere presence says nothing). Without this, a player
+// with no controller would be paused forever in the headset.
+bool PlayerOneUsesKeyboard() {
+    const auto& p1 = Settings::values.players.GetValue()[0];
+    for (const auto& binding : p1.buttons) {
+        if (Common::ParamPackage{binding}.Get("engine", "") == "keyboard") {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The XR thread is the only thread that feeds the virtual gamepad; controller callbacks
 // arriving on any other thread are real gamepad (or keyboard) input.
 thread_local bool tls_is_xr_thread = false;
@@ -78,6 +92,9 @@ public:
         : system_(system), input_(input), set_paused_(std::move(set_paused)) {}
 
     std::atomic<bool> running{false};
+    // Set when the host gives up on a stuck XR thread: every call from it becomes a no-op, so it
+    // can never touch input, HID or settings after Stop() has returned.
+    std::atomic<bool> detached{false};
     std::atomic<bool> gamepad_connected{false};
     std::atomic<bool> gamepad_activity{false};
     std::atomic<double> frame_ms{-1.0};
@@ -85,6 +102,9 @@ public:
     bool IsRunning() override { return running; }
 
     void SetPadState(int player, const SwitchPadState& s, double dt_s) override {
+        if (detached) {
+            return;
+        }
         auto* pad = input_.GetVirtualGamepad();
         const std::size_t port = static_cast<std::size_t>(player);
         const uint32_t changed = s.buttons ^ last_buttons_;
@@ -107,6 +127,9 @@ public:
     }
 
     void ResetPad(int player) override {
+        if (detached) {
+            return;
+        }
         auto* pad = input_.GetVirtualGamepad();
         const std::size_t port = static_cast<std::size_t>(player);
         for (const auto& m : kButtons) {
@@ -120,7 +143,7 @@ public:
     // Desktop meaning: low = left Joy-Con side -> left hand, high = right side -> right hand.
     void GetRumble(int player, float& left, float& right) override {
         left = right = 0.0f;
-        if (player != 0 || !running) {
+        if (player != 0 || !running || detached) {
             return;
         }
         auto& hid = system_.HIDCore();
@@ -137,13 +160,23 @@ public:
     }
 
     void SetPortPause(bool paused) override {
+        if (detached) {
+            return;
+        }
         if (paused != port_paused_ && set_paused_) {
             set_paused_(paused);
         }
         port_paused_ = paused;
     }
 
+    // Preset values are temporary. They are written to the settings' CUSTOM (per-game) slot, which
+    // normal config saves never write, and the previous state is restored by RestoreSettings().
+    // Settings without a custom slot (not Switchable) cannot be kept out of a config save, so
+    // they are left alone.
     void ApplySettings(const SettingsMap& s, bool include_resolution) override {
+        if (detached) {
+            return;
+        }
         std::scoped_lock lock{settings_mutex_};
         auto& by_key = Settings::values.linkage.by_key;
         for (const auto& [key, value] : s) {
@@ -154,18 +187,33 @@ public:
             if (it == by_key.end() || !it->second) {
                 continue;
             }
-            originals_.try_emplace(key, it->second->ToStringGlobal());
-            it->second->LoadString(value);
+            Settings::BasicSetting* setting = it->second;
+            if (!setting->Switchable()) {
+                LOG_DEBUG(Frontend, "[VR] preset key '{}' has no custom slot, skipped", key);
+                continue;
+            }
+            const auto [saved, inserted] = originals_.try_emplace(key);
+            if (inserted) {
+                saved->second.was_global = setting->UsingGlobal();
+                saved->second.value = setting->ToString();
+            }
+            setting->SetGlobal(false); // from here on the custom slot is in effect
+            setting->LoadString(value);
         }
     }
 
     void RestoreSettings() {
         std::scoped_lock lock{settings_mutex_};
         auto& by_key = Settings::values.linkage.by_key;
-        for (const auto& [key, value] : originals_) {
-            if (const auto it = by_key.find(key); it != by_key.end() && it->second) {
-                it->second->LoadString(value);
+        for (const auto& [key, saved] : originals_) {
+            const auto it = by_key.find(key);
+            if (it == by_key.end() || !it->second) {
+                continue;
             }
+            if (!saved.was_global) {
+                it->second->LoadString(saved.value); // a per-game custom value was in effect
+            }
+            it->second->SetGlobal(saved.was_global);
         }
         originals_.clear();
     }
@@ -179,7 +227,18 @@ private:
     uint32_t last_buttons_ = 0;
     bool port_paused_ = false;
     std::mutex settings_mutex_;
-    std::map<std::string, std::string> originals_;
+    struct SavedSetting {
+        std::string value;     // effective value before VR touched it
+        bool was_global = true; // whether the global slot was the effective one
+    };
+    std::map<std::string, SavedSetting> originals_;
+};
+
+// Hooks as seen by one XR session. Stop() clears `live`, so a thread that is abandoned (and may
+// still fire callbacks later) can never call into a MainWindow that has moved on.
+struct SessionHooks {
+    XrHost::Hooks hooks;
+    std::atomic<bool> live{true};
 };
 
 XrHost::XrHost(Core::System& system, InputCommon::InputSubsystem& input, Hooks hooks)
@@ -194,7 +253,12 @@ bool XrHost::BeforeLoad() {
     if (const char* e = std::getenv("LICHII_XR"); e && std::string{e} == "0") {
         return false;
     }
-    bridge_ = std::make_unique<DesktopBridge>(system_, input_, hooks_.set_paused);
+    session_hooks_ = std::make_shared<SessionHooks>();
+    session_hooks_->hooks = hooks_;
+    bridge_ = std::make_unique<DesktopBridge>(
+        system_, input_, [box = session_hooks_](bool paused) {
+            if (box->live && box->hooks.set_paused) box->hooks.set_paused(paused);
+        });
     PollDevices();
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -211,11 +275,11 @@ bool XrHost::BeforeLoad() {
     auto ready_future = ready.get_future();
     auto ready_ptr = std::make_shared<std::promise<bool>>(std::move(ready));
     cb.on_init_result = [ready_ptr](bool ok) { ready_ptr->set_value(ok); };
-    cb.on_exit = [this] {
-        if (hooks_.stop_game) hooks_.stop_game();
+    cb.on_exit = [box = session_hooks_] {
+        if (box->live && box->hooks.stop_game) box->hooks.stop_game();
     };
-    cb.on_mode = [this](PlayMode m) {
-        if (hooks_.mode_changed) hooks_.mode_changed(m == PlayMode::VR);
+    cb.on_mode = [box = session_hooks_](PlayMode m) {
+        if (box->live && box->hooks.mode_changed) box->hooks.mode_changed(m == PlayMode::VR);
     };
 
     app_ = std::make_unique<XrDesktopApp>(std::move(cb), bridge_.get(), start, user_max);
@@ -228,9 +292,11 @@ bool XrHost::BeforeLoad() {
     bridge_->running = true;
 
     XrDesktopApp* app = app_.get();
-    thread_ = std::thread([app] {
+    thread_done_ = std::make_shared<std::atomic<bool>>(false);
+    thread_ = std::thread([app, done = thread_done_] {
         tls_is_xr_thread = true;
         app->Run();
+        *done = true;
     });
 
     // xrCreateInstance can start SteamVR, which takes a few seconds on a cold start.
@@ -289,23 +355,68 @@ void XrHost::Stop() {
             callback_keys_[i] = -1;
         }
     }
+    if (session_hooks_) {
+        session_hooks_->live = false; // no more callbacks into MainWindow from this session
+    }
     if (app_) {
         app_->RequestExit();
     }
+    bool abandoned = false;
     if (thread_.joinable()) {
-        thread_.join();
+        // xrWaitFrame & co. can hang inside a misbehaving runtime: never wait forever on the
+        // thread that runs them (this is called from the UI thread, at boot and at shutdown).
+        constexpr auto kStopWait = std::chrono::seconds(2);
+        const auto deadline = std::chrono::steady_clock::now() + kStopWait;
+        while (!*thread_done_ && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (*thread_done_) {
+            thread_.join();
+        } else {
+            LOG_ERROR(Frontend, "[VR] XR thread did not exit within {} s; abandoning it",
+                      kStopWait.count());
+            abandoned = true;
+            if (bridge_) {
+                bridge_->detached = true; // everything it still calls is now a no-op
+            }
+            thread_.detach();
+        }
     }
-    app_.reset();
+    thread_done_.reset();
+    session_hooks_.reset();
     if (bridge_) {
         bridge_->running = false;
         bridge_->RestoreSettings();
+    }
+    if (abandoned) {
+        // The stuck thread still holds pointers to the app and the bridge: leak them (a few
+        // hundred bytes, once) instead of freeing memory under it.
+        (void)app_.release();
+        (void)bridge_.release();
+    } else {
+        app_.reset();
         bridge_.reset();
     }
 }
 
-void XrHost::OnPerfStats(double frametime_s) {
-    if (bridge_ && frametime_s > 0.0) {
-        bridge_->frame_ms = frametime_s * 1000.0;
+// Real work per emulated frame, speed-limiter sleeps excluded (the governor would otherwise see
+// a frame time pinned at the target and never find headroom). The limiter only sleeps when
+// emulation is ahead of its target, and never in multicore mode or with the limit off.
+static double WorkMs(double frametime_s, double emulation_speed) {
+    const double frametime_ms = frametime_s * 1000.0;
+    if (Settings::values.use_multi_core.GetValue() || !Settings::SpeedLimitEnabled()) {
+        return frametime_ms > 0.0 ? frametime_ms : -1.0;
+    }
+    const double target = Settings::SpeedLimit() / 100.0;
+    if (emulation_speed <= 0.0 || target <= 0.0 || emulation_speed >= 0.97 * target) {
+        return -1.0; // keeping up while limited: work is somewhere below the budget, unknown
+    }
+    return (1000.0 / 60.0) / emulation_speed; // behind target: nothing slept, wall time = work
+}
+
+void XrHost::OnPerfStats(double frametime_s, double emulation_speed) {
+    if (bridge_) {
+        bridge_->frame_ms = WorkMs(frametime_s, emulation_speed);
     }
 }
 
@@ -319,6 +430,9 @@ void XrHost::PollDevices() {
             connected = true;
             break;
         }
+    }
+    if (!connected) {
+        connected = PlayerOneUsesKeyboard();
     }
     bridge_->gamepad_connected = connected;
     if (app_) {

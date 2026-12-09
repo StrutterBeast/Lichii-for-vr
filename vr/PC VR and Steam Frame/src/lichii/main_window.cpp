@@ -4872,12 +4872,21 @@ void MainWindow::StartXrForBoot() {
                         xr_paused_game = false;
                         return;
                     }
+                    // OnPauseGame/OnStartGame clear xr_paused_game for player actions; these
+                    // calls are VR's own.
+                    struct Toggling {
+                        bool& flag;
+                        explicit Toggling(bool& f) : flag(f) { flag = true; }
+                        ~Toggling() { flag = false; }
+                    } toggling{xr_toggling};
                     if (paused && QtCommon::emu_thread->IsRunning()) {
                         OnPauseGame();
                         xr_paused_game = true;
                         statusBar()->showMessage(tr("VR: no controller in use, game paused"),
                                                  4000);
                     } else if (!paused && xr_paused_game) {
+                        // Only resume a pause VR itself made and the player has not touched
+                        // since (a manual pause/resume in between clears xr_paused_game).
                         xr_paused_game = false;
                         if (!QtCommon::emu_thread->IsRunning()) {
                             OnStartGame();
@@ -4910,6 +4919,11 @@ void MainWindow::StartXrForBoot() {
 
 #endif
 void MainWindow::OnStartGame() {
+#ifdef LICHII_XR
+    if (!xr_toggling) {
+        xr_paused_game = false; // the player resumed: VR no longer owns the pause
+    }
+#endif
     PreventOSSleep();
 
     QtCommon::emu_thread->SetRunning(true);
@@ -4940,6 +4954,11 @@ void MainWindow::OnRestartGame() {
 }
 
 void MainWindow::OnPauseGame() {
+#ifdef LICHII_XR
+    if (!xr_toggling) {
+        xr_paused_game = false; // the player paused: VR must never resume this game
+    }
+#endif
     // A resume still waiting for buttons to be let go must not undo this pause later.
     resume_timer.stop();
     QtCommon::emu_thread->SetRunning(false);
@@ -8719,7 +8738,7 @@ void MainWindow::UpdateStatusBar() {
     auto results = QtCommon::system->GetAndResetPerfStats();
 #ifdef LICHII_XR
     if (xr_host) {
-        xr_host->OnPerfStats(results.frametime);
+        xr_host->OnPerfStats(results.frametime, results.emulation_speed);
         xr_host->PollDevices();
     }
 #endif

@@ -652,7 +652,8 @@ private:
 #ifdef LICHII_XR
     // VR port (PC VR / Steam Frame): created at the first game boot, see lichii/xr/xr_host.h.
     std::unique_ptr<lq::XrHost> xr_host;
-    bool xr_paused_game = false;
+    bool xr_paused_game = false; // the game is paused by VR (and nothing else)
+    bool xr_toggling = false;    // VR itself is pausing/resuming: not a player action
     void StartXrForBoot();
 #endif
 

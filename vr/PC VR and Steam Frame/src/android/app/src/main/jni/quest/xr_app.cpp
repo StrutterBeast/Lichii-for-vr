@@ -49,7 +49,7 @@ constexpr ScreenPlacement kFlatScreen{3.0f, 3.2f, -0.15f};  // cinema screen for
 constexpr ScreenPlacement kVrScreen{1.5f, 1.5f, -0.10f};    // closer screen while holding Touch
 
 // Emulated Switch "system frames" run at 60 Hz; the governor compares real work per frame
-// against that budget (Lichii's PerfStats frametime excludes idle waiting).
+// against that budget (EmuBridge::SystemFrameMs strips speed-limiter sleeps).
 constexpr double kSystemFps = 60.0;
 
 XrPerfSettingsLevelEXT ToXr(XrPerfLevel l) {
@@ -76,8 +76,9 @@ XrApp::~XrApp() = default;
 // ---- init ------------------------------------------------------------------------------------
 bool XrApp::Init(JNIEnv* env) {
     if (!InitInstance() || !InitEgl() || !InitSession() || !InitActions()) return false;
-    // Boot: everything including internal resolution (Lichii reads it when the game starts).
-    ApplyPreset(applied_preset_, true);
+    // The emulator settings of the boot preset are NOT applied here: the game's own configuration
+    // has not been loaded yet and would overwrite them. Kotlin calls ApplyBootPreset() after the
+    // config load, right before the game boots.
     return CreateSurfaceSwapchain(env);
 }
 
@@ -272,15 +273,17 @@ bool XrApp::CreateSurfaceSwapchain(JNIEnv* env) {
     // Size is fixed for the session at the user's max preset, so the governor never has to
     // swap Lichii's surface mid-game. Lower presets render less and FSR fills the gap.
     const PerfPreset& p = GetPreset(user_max_);
+    // XR_KHR_android_surface_swapchain reserves format, sampleCount, faceCount, arraySize and
+    // mipCount: they must be zero (the Surface's producer, Lichii's Vulkan swapchain, decides).
     XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-    ci.format = 0;  // the Surface's producer (Lichii's Vulkan swapchain) chooses
-    ci.sampleCount = 1;
+    ci.format = 0;
+    ci.sampleCount = 0;
     ci.width = static_cast<uint32_t>(p.screen_tex_w);
     ci.height = static_cast<uint32_t>(p.screen_tex_h);
-    ci.faceCount = 1;
-    ci.arraySize = 1;
-    ci.mipCount = 1;
+    ci.faceCount = 0;
+    ci.arraySize = 0;
+    ci.mipCount = 0;
     jobject surface = nullptr;
     XR_CHECK(pfn_surface_swapchain_(session_, &ci, &screen_, &surface));
     if (!surface) return false;
@@ -294,6 +297,7 @@ bool XrApp::CreateSurfaceSwapchain(JNIEnv* env) {
 }
 
 void XrApp::ApplyPreset(PresetId id, bool boot) {
+    std::lock_guard<std::mutex> lock(preset_mutex_);
     const PerfPreset& p = GetPreset(id);
     // Lichii reads internal resolution when a game boots, so live changes skip it.
     emu_->ApplySettings(ToEmulatorSettings(p), boot);
@@ -323,12 +327,30 @@ bool XrApp::Run() {
             }
             Frame(env);
         }
+        if (runtime_exit_ && !surface_released_) {
+            // The runtime ended the session on its own. Lichii may still be drawing into the
+            // swapchain's Surface: have Java detach it first, then destroy the swapchain. (When
+            // Kotlin asked us to stop, it has already detached before calling nativeStop.)
+            env->CallStaticVoidMethod(cb_.bridge_class, cb_.on_exiting);
+            std::unique_lock<std::mutex> lk(surface_mutex_);
+            surface_cv_.wait_for(lk, std::chrono::seconds(1), [this] { return surface_released_; });
+        }
     }
     Shutdown();
     if (screen_surface_) env->DeleteGlobalRef(screen_surface_);
     screen_surface_ = nullptr;
+    // Init ran on this worker thread after nativeStart had already returned success.
+    if (!ok) env->CallStaticVoidMethod(cb_.bridge_class, cb_.on_failed);
     cb_.vm->DetachCurrentThread();
     return ok;
+}
+
+void XrApp::NotifySurfaceReleased() {
+    {
+        std::lock_guard<std::mutex> lk(surface_mutex_);
+        surface_released_ = true;
+    }
+    surface_cv_.notify_all();
 }
 
 void XrApp::Shutdown() {
@@ -373,6 +395,7 @@ void XrApp::PollEvents() {
                 session_running_ = false;
             } else if (state_ == XR_SESSION_STATE_EXITING ||
                        state_ == XR_SESSION_STATE_LOSS_PENDING) {
+                runtime_exit_ = true;
                 exit_requested_ = true;
             }
         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {

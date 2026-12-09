@@ -117,16 +117,36 @@ public:
         const auto now = std::chrono::steady_clock::now();
         if (now - last_sample_ >= std::chrono::milliseconds(500)) {
             last_sample_ = now;
+            cached_ms_ = -1.0;  // unknown unless this sample yields real work time
             auto& session = EmulationSession::GetInstance();
             if (session.IsRunning() && !session.IsPaused()) {
                 const auto r = session.System().GetAndResetPerfStats();
-                if (r.frametime > 0.0) cached_ms_ = r.frametime * 1000.0;
+                cached_ms_ = WorkMs(r.frametime * 1000.0, r.emulation_speed);
             }
         }
         return cached_ms_;
     }
 
 private:
+    // Real work per system frame, with speed-limiter sleeps taken out.
+    // With the speed limiter on, PerfStats' frametime can contain the limiter's sleep, which
+    // pins it near the target frame time and hides both headroom and (mildly) overload. The
+    // limiter only sleeps when emulation is AHEAD of its target, so:
+    //   * limiter off (or multicore, where it never sleeps) -> frametime is pure work;
+    //   * limiter on, falling behind (speed below target) -> no sleeping happens, wall time per
+    //     emulated frame is the work: 16.67 ms / emulation_speed;
+    //   * limiter on, keeping up   -> work is unmeasurable (somewhere below the budget): unknown.
+    // Returns < 0 for unknown, which the governor ignores.
+    static double WorkMs(double frametime_ms, double emulation_speed) {
+        // SpeedLimiter::DoSpeedLimiting returns immediately in multicore mode or with the limit off.
+        if (Settings::values.use_multi_core.GetValue() || !Settings::SpeedLimitEnabled())
+            return frametime_ms > 0.0 ? frametime_ms : -1.0;
+        const double target = Settings::SpeedLimit() / 100.0;
+        if (emulation_speed <= 0.0 || target <= 0.0) return -1.0;
+        if (emulation_speed >= 0.97 * target) return -1.0;
+        return (1000.0 / 60.0) / emulation_speed;
+    }
+
     uint32_t last_buttons_ = 0;
     bool port_paused_ = false;
     std::chrono::steady_clock::time_point last_sample_{};

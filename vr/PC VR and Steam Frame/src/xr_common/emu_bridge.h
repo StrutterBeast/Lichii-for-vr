@@ -19,7 +19,9 @@ public:
     // Pauses only on the port's behalf; never resumes a pause the user made in Lichii's menu.
     virtual void SetPortPause(bool paused) = 0;
     virtual void ApplySettings(const SettingsMap& s, bool include_resolution) = 0;
-    // Milliseconds of real work per emulated 60 Hz system frame (excludes waiting). <0 = unknown.
+    // Milliseconds of real work per emulated 60 Hz system frame. Must exclude speed-limiter sleeps
+    // (the governor treats a pinned, slept-up frame time as "no headroom"). <0 = unknown, and the
+    // governor then neither steps down nor up.
     virtual double SystemFrameMs() = 0;
 };
 

@@ -311,7 +311,16 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     RenderAppletCaptureLayer(framebuffers);
 
+    // The headset mirror does not depend on the desktop window: keep feeding it while the window
+    // is minimized or hidden.
+    const bool xr_mirrored = RenderXrMirror(framebuffers);
+
     if (!render_window.IsShown()) {
+        if (xr_mirrored) {
+            // Nothing presents while hidden, so submit the mirror's work ourselves or its
+            // readbacks would never complete.
+            scheduler.Flush();
+        }
         return;
     }
 
@@ -319,7 +328,6 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         VideoCommon::StutterTrace::OnPresent();
     }
     RenderScreenshot(framebuffers);
-    RenderXrMirror(framebuffers);
     const auto acquiring = trace ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
     Frame* frame = [this] {
@@ -547,11 +555,11 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
     renderer_settings.screenshot_requested = false;
 }
 
-void RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers) {
+bool RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers) {
     u32 width = 0;
     u32 height = 0;
     if (!VideoCore::XrMirror::Wanted(width, height)) {
-        return;
+        return false;
     }
     // Publish every readback the GPU has finished since the last frame.
     for (auto& readback : xr_readback) {
@@ -565,7 +573,7 @@ void RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> fr
     auto& readback = xr_readback[xr_next];
     if (readback.pending) {
         // The GPU is three frames behind: skip the mirror this frame rather than wait.
-        return;
+        return false;
     }
     if (!readback.buffer || readback.width != width || readback.height != height) {
         readback.buffer = CreateWrappedBuffer(memory_allocator,
@@ -577,16 +585,17 @@ void RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> fr
     // Same path as screenshots: SDR, the user's upscaler (FSR on the low presets), RGBA8 bytes
     // that the VR host copies straight into an sRGB swapchain image.
     const auto layout = Layout::DefaultFrameLayout(width, height);
-    blit_xr.DrawToFrame(device, rasterizer, &xr_frame, framebuffers, layout, 1,
+    blit_xr.DrawToFrame(device, rasterizer, &readback.frame, framebuffers, layout, 1,
                         VK_FORMAT_R8G8B8A8_UNORM, CaptureHdrPresent());
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([image = *xr_frame.image, buffer = *readback.buffer, width,
+    scheduler.Record([image = *readback.frame.image, buffer = *readback.buffer, width,
                       height](vk::CommandBuffer cmdbuf) {
         DownloadColorImage(cmdbuf, image, buffer, VkExtent3D{width, height, 1});
     });
     readback.tick = scheduler.CurrentTick();
     readback.pending = true;
     xr_next = (xr_next + 1) % xr_readback.size();
+    return true;
 }
 
 std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {

@@ -4802,3 +4802,1253 @@ index dd30669..fa7b041 100644
 -- 
 2.43.0
 
+From 08c1f1490052c2db4d3db493825e367c93bf911d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 01:05:45 -0500
+Subject: [PATCH] Address review findings for the Quest and PC VR ports
+
+Quest / Android
+- Keep QuestBridge callbacks through R8 (@Keep) and fail cleanly if lookup fails.
+- Replay the current headset Surface to replacement fragments; use it for
+  asynchronous EmuReady launches (listeners installed after game setup).
+- Report XR init failure that happens after nativeStart returned: fall back to
+  the 2D SurfaceView and never leave start() reporting success for a dead host.
+- nativeStart no longer reuses a host that exited on its own.
+- Apply the boot preset after the game's configuration is loaded, not at start.
+- Ignore headset motion sensors while Touch controllers drive player 1.
+- Detach Lichii from the headset Surface before the XR session ends (stop and
+  runtime-initiated exit); pass zero for reserved Android Surface swapchain fields.
+- Feed the perf governor real work time, without speed-limiter sleeps.
+
+Shared core
+- A mode lock set before the first update survives the startup default.
+
+PC VR
+- Keep the headset mirror running while the desktop window is hidden; use one
+  blit target per readback slot.
+- Apply temporary presets only to custom setting slots so config saves never
+  persist them; skip settings that cannot be kept out of a save.
+- Bounded stop of the XR thread (abandon a stuck one) at boot and shutdown;
+  hooks cannot fire into a stopped session.
+- Never resume a game the player paused or resumed manually.
+- Keyboard-only play counts as an input device in the headset.
+- Guard EmulatedController::last_vibration_value (rumble read vs HID write).
+
+Docs
+- Say to apply the patch before building.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HmhnM61EBRRXWciGCcfLj7
+---
+ src/android/QUEST.md                          |  15 ++
+ .../lichii/activities/EmulationActivity.kt    |  10 +-
+ .../lichii/fragments/EmulationFragment.kt     |  57 +++++--
+ .../zortos293/lichii/quest/QuestBridge.kt     |  99 ++++++++++--
+ .../app/src/main/jni/quest/lichii_bridge.cpp  |  22 ++-
+ .../app/src/main/jni/quest/quest_jni.cpp      |  21 ++-
+ src/android/app/src/main/jni/quest/xr_app.cpp |  39 ++++-
+ src/android/app/src/main/jni/quest/xr_app.h   |  16 ++
+ src/lichii/main_window.cpp                    |  21 ++-
+ src/lichii/main_window.h                      |   3 +-
+ src/lichii/xr/PCVR.md                         |  11 ++
+ src/lichii/xr/xr_host.cpp                     | 150 +++++++++++++++---
+ src/lichii/xr/xr_host.h                       |  10 +-
+ .../renderer_vulkan/renderer_vulkan.cpp       |  21 ++-
+ .../renderer_vulkan/renderer_vulkan.h         |   7 +-
+ src/xr_common/emu_bridge.h                    |   4 +-
+ src/xr_common/input_mode_manager.cpp          |   3 +-
+ src/xr_common/tests/test_core.cpp             |  12 ++
+ 18 files changed, 453 insertions(+), 68 deletions(-)
+
+diff --git a/src/android/QUEST.md b/src/android/QUEST.md
+index a55f9a8..d303e40 100644
+--- a/src/android/QUEST.md
++++ b/src/android/QUEST.md
+@@ -6,6 +6,21 @@ Lichii ships no games, keys or firmware. Dump your own.
+ 
+ ## Build
+ 
++The Quest port is delivered as a patch on top of the Lichii source tree. Apply it first: without it
++there is no `quest` flavor and none of the files below exist.
++
++```
++cd <lichii source root>
++git am /path/to/lichii-vr-all-in-one.patch      # or: git apply --index /path/to/lichii-vr-all-in-one.patch
++```
++
++`lichii-vr-all-in-one.patch` contains this Quest port and the PC VR / Steam Frame port (that half
++is only compiled with `LICHII_XR=ON`). Apply it to a tree that does not have either part yet; to
++add only the PC VR half to a tree that already has the Quest port, use
++`lichii-pcvr-steamframe.patch` instead.
++
++Then build the APK:
++
+ ```
+ cd src/android
+ ./gradlew assembleQuestRelease        # or assembleQuestDebug
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/activities/EmulationActivity.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/activities/EmulationActivity.kt
+index ddec70b..3c7bace 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/activities/EmulationActivity.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/activities/EmulationActivity.kt
+@@ -127,8 +127,9 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
+ 
+         NativeConfig.reloadGlobalConfig()
+ 
+-        // Quest flavor: open the headset session. Settings it applies go on top of the config
+-        // just loaded, and Lichii gets the headset surface before the game starts.
++        // Quest flavor: open the headset session so Lichii gets the headset surface before the
++        // game starts. The preset's emulator settings are applied later, by EmulationFragment,
++        // once the game's own configuration is loaded (see QuestBridge.applyBootPreset).
+         QuestBridge.start(this)
+ 
+         InputHandler.updateControllerData()
+@@ -506,6 +507,11 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
+         if (!NativeLibrary.isRunning() || NativeLibrary.isPaused()) {
+             return
+         }
++        // In Touch (VR) mode the controllers supply player 1's motion. The headset's own sensors
++        // would fight them (head movement becoming gyro input), so ignore them.
++        if (QuestBridge.isVrMode) {
++            return
++        }
+ 
+         val rotation = this.display?.rotation
+         if (rotation == Surface.ROTATION_90) {
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt
+index a7c22b4..09db4d9 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/fragments/EmulationFragment.kt
+@@ -497,8 +497,19 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+ 
+                                     completeViewSetup()
+ 
++                                    // On Quest the output surface is the headset's, not the
++                                    // SurfaceView's. emulationState only exists now, so hook up
++                                    // the listeners (this replays the headset surface).
++                                    installQuestListeners()
++
+                                     // For intent launches, check if surface is ready and start emulation
+                                     binding.root.post {
++                                        if (_binding == null) return@post
++                                        if (QuestBridge.usesHeadsetSurface) {
++                                            // The listener above (or the XR session's own surface
++                                            // callback) starts it through onRenderSurface.
++                                            return@post
++                                        }
+                                         if (binding.surfaceEmulation.holder.surface?.isValid == true && !emulationStarted) {
+                                             emulationStarted = true
+                                             emulationState.newSurface(
+@@ -613,22 +624,40 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+         return binding.root
+     }
+ 
++    /**
++     * Quest flavor: route the headset surface (and exit / host-failure events) to this fragment.
++     * Needs [emulationState], which an EmuReady launch only creates later, so that path calls this
++     * again once its game setup finishes. Installing the surface listener replays the current
++     * headset surface, so it does not matter whether the surface or the listener came first.
++     */
++    private fun installQuestListeners() {
++        if (!QuestBridge.isActive || !this::emulationState.isInitialized) return
++        QuestBridge.hostFailedListener = {
++            // The XR host could not start: the SurfaceView (ignored while the headset surface was
++            // expected) becomes the render target after all.
++            if (_binding != null && !emulationStarted) {
++                binding.surfaceEmulation.holder.surface?.takeIf { it.isValid }?.let {
++                    onRenderSurface(it)
++                }
++            }
++        }
++        QuestBridge.surfaceListener = { surface -> onRenderSurface(surface) }
++        // Menu + right stick click in VR: same as the in-game menu's Exit.
++        QuestBridge.exitListener = {
++            clearPausedFrame()
++            emulationState.stop()
++            NativeConfig.reloadGlobalConfig()
++            emulationViewModel.setIsEmulationStopping(true)
++        }
++    }
++
+     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+         super.onViewCreated(view, savedInstanceState)
+         if (requireActivity().isFinishing) {
+             return
+         }
+ 
+-        if (QuestBridge.isActive && this::emulationState.isInitialized) {
+-            QuestBridge.surfaceListener = { surface -> onRenderSurface(surface) }
+-            // Menu + right stick click in VR: same as the in-game menu's Exit.
+-            QuestBridge.exitListener = {
+-                clearPausedFrame()
+-                emulationState.stop()
+-                NativeConfig.reloadGlobalConfig()
+-                emulationViewModel.setIsEmulationStopping(true)
+-            }
+-        }
++        installQuestListeners()
+ 
+         if (args.overlayGamelessEditMode) {
+             setupOverlayGamelessEditMode()
+@@ -1487,6 +1516,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+         if (QuestBridge.isActive) {
+             QuestBridge.surfaceListener = null
+             QuestBridge.exitListener = null
++            QuestBridge.hostFailedListener = null
+         }
+         amiiboLoadJob?.cancel()
+         amiiboLoadJob = null
+@@ -1933,7 +1963,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+         Log.debug("[EmulationFragment] Surface changed. Resolution: " + width + "x" + height)
+         // On Quest, Lichii draws into the headset compositor's surface (QuestBridge), not this view.
+-        if (QuestBridge.isActive) return
++        if (QuestBridge.usesHeadsetSurface) return
+         onRenderSurface(holder.surface)
+     }
+ 
+@@ -1967,7 +1997,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+     }
+ 
+     override fun surfaceDestroyed(holder: SurfaceHolder) {
+-        if (QuestBridge.isActive) return // the headset surface lives as long as the XR session
++        if (QuestBridge.usesHeadsetSurface) return // the headset surface lives as long as the XR session
+         if (this::emulationState.isInitialized && !hasNewerEmulationFragment()) {
+             emulationState.clearSurface()
+         }
+@@ -2388,6 +2418,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+             emulationThread.join()
+             emulationThread = Thread({
+                 Log.debug("[EmulationFragment] Starting emulation thread.")
++                QuestBridge.applyBootPreset()
+                 NativeLibrary.run(gamePath, programIndex, false)
+             }, "NativeEmulation")
+             emulationThread.start()
+@@ -2455,6 +2486,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+                     NativeLibrary.surfaceChanged(currentSurface)
+                     emulationThread = Thread({
+                         Log.debug("[EmulationFragment] Starting emulation thread.")
++                        // Game config is loaded by now; apply the Quest preset on top of it.
++                        QuestBridge.applyBootPreset()
+                         NativeLibrary.run(gamePath, programIndex, true)
+                     }, "NativeEmulation")
+                     emulationThread.start()
+diff --git a/src/android/app/src/main/java/io/github/zortos293/lichii/quest/QuestBridge.kt b/src/android/app/src/main/java/io/github/zortos293/lichii/quest/QuestBridge.kt
+index 9648790..67588f4 100644
+--- a/src/android/app/src/main/java/io/github/zortos293/lichii/quest/QuestBridge.kt
++++ b/src/android/app/src/main/java/io/github/zortos293/lichii/quest/QuestBridge.kt
+@@ -12,6 +12,8 @@ import android.os.Handler
+ import android.os.Looper
+ import android.view.InputDevice
+ import android.view.Surface
++import androidx.annotation.Keep
++import io.github.zortos293.lichii.NativeLibrary
+ import io.github.zortos293.lichii.BuildConfig
+ import io.github.zortos293.lichii.utils.Log
+ 
+@@ -24,6 +26,9 @@ import io.github.zortos293.lichii.utils.Log
+  *  - VR mode: pick up the Touch controllers. Touch is mapped to a Switch Pro Controller.
+  *  - Menu + right stick click quits back to the game list.
+  */
++// @Keep: release builds run R8, which would otherwise rename/strip the methods the native side
++// looks up by name (onXrSurface, onExitRequested, ...), making nativeStart fail.
++@Keep
+ object QuestBridge : InputManager.InputDeviceListener {
+     /** True only in the quest flavor (native side compiled with -DLICHII_QUEST=ON). */
+     @JvmStatic
+@@ -35,23 +40,37 @@ object QuestBridge : InputManager.InputDeviceListener {
+     private const val OCULUS_VENDOR_ID = 0x2833
+ 
+     private val main = Handler(Looper.getMainLooper())
+-    private var running = false
++    @Volatile private var running = false
+     private var activity: Activity? = null
+     private var inputManager: InputManager? = null
+ 
+-    private var pendingSurface: Surface? = null
++    /**
++     * The surface the XR session handed out. Kept for the whole session (not consumed) so a
++     * replacement EmulationFragment (ROM swap, recreation) can be given the same surface.
++     * Main thread only.
++     */
++    private var currentSurface: Surface? = null
+ 
+     /** Set by EmulationFragment: receives the headset surface instead of the SurfaceView's. */
+     var surfaceListener: ((Surface) -> Unit)? = null
+         set(value) {
+             field = value
+-            val s = pendingSurface
+-            if (value != null && s != null) {
+-                pendingSurface = null
+-                value(s)
+-            }
++            val s = currentSurface
++            if (value != null && s != null && s.isValid) value(s) // replay to every new listener
+         }
+ 
++    /** Set by EmulationFragment: the XR host failed to start, so render to the SurfaceView. */
++    var hostFailedListener: (() -> Unit)? = null
++
++    /** True while the headset compositor, not the fragment's SurfaceView, supplies the surface. */
++    val usesHeadsetSurface: Boolean
++        get() = isActive && running
++
++    /** True while Touch controllers drive player 1 (VR mode); the headset's own sensors must not. */
++    @Volatile
++    var isVrMode: Boolean = false
++        private set
++
+     /** Set by EmulationActivity: Menu + R3 in VR. */
+     var exitListener: (() -> Unit)? = null
+ 
+@@ -77,20 +96,44 @@ object QuestBridge : InputManager.InputDeviceListener {
+         refreshGamepads()
+     }
+ 
+-    fun stop() {
++    fun stop() = shutdown(savePreset = true)
++
++    private fun shutdown(savePreset: Boolean) {
+         if (!running) return
+         running = false
+         inputManager?.unregisterInputDeviceListener(this)
+         inputManager = null
++        // Lichii must stop writing to the headset surface before the XR session and its
++        // swapchain are destroyed.
++        detachSurface()
+         val preset = nativeStop()
+         activity?.let {
+-            if (preset >= 0) {
++            if (savePreset && preset >= 0) {
+                 it.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                     .putInt(KEY_PRESET, preset).apply()
+             }
+         }
+         activity = null
+-        pendingSurface = null
++        isVrMode = false
++    }
++
++    /** Detaches Lichii's renderer from the headset surface (main thread). */
++    private fun detachSurface() {
++        if (currentSurface != null && NativeLibrary.isRunning()) {
++            if (!NativeLibrary.isPaused()) NativeLibrary.pauseEmulation()
++            NativeLibrary.surfaceDestroyed()
++        }
++        currentSurface = null
++    }
++
++    /**
++     * Applies the performance preset's emulator settings. Call after the game's configuration has
++     * been loaded and right before the game boots (it would otherwise be overwritten by the
++     * per-game config load, and resolution is only read at boot). Safe from any thread.
++     */
++    @JvmStatic
++    fun applyBootPreset() {
++        if (running) nativeApplyBootPreset()
+     }
+ 
+     /** 0 Potato, 1 Low, 2 Balanced, 3 High. Takes effect next game. */
+@@ -146,28 +189,60 @@ object QuestBridge : InputManager.InputDeviceListener {
+ 
+     // ---- called from native (XR thread) ------------------------------------------------------
+ 
++    @Keep
+     @JvmStatic
+     fun onXrSurface(surface: Surface) {
+         main.post {
+-            val l = surfaceListener
+-            if (l != null) l(surface) else pendingSurface = surface
++            currentSurface = surface
++            surfaceListener?.invoke(surface)
+         }
+     }
+ 
++    @Keep
+     @JvmStatic
+     fun onExitRequested() {
+         main.post { exitListener?.invoke() }
+     }
+ 
++    @Keep
+     @JvmStatic
+     fun onModeChanged(mode: Int) {
++        isVrMode = mode == 1
+         main.post { modeListener?.invoke(mode) }
+     }
+ 
++    /** The XR worker could not initialize (it starts asynchronously after nativeStart returned). */
++    @Keep
++    @JvmStatic
++    fun onXrInitFailed() {
++        main.post {
++            if (!running) return@post
++            Log.error("[Quest] OpenXR host failed to initialize; falling back to the 2D surface")
++            shutdown(savePreset = false)
++            hostFailedListener?.invoke()
++        }
++    }
++
++    /**
++     * The XR runtime ended the session on its own (headset removed for good, runtime loss). The
++     * native side waits briefly for [nativeSurfaceReleased] before destroying the swapchain.
++     */
++    @Keep
++    @JvmStatic
++    fun onXrHostExiting() {
++        main.post {
++            detachSurface()
++            nativeSurfaceReleased()
++            exitListener?.invoke()
++        }
++    }
++
+     // ---- native ------------------------------------------------------------------------------
+ 
+     @JvmStatic private external fun nativeStart(activity: Activity, startPreset: Int, maxPreset: Int): Boolean
+     @JvmStatic private external fun nativeStop(): Int
++    @JvmStatic private external fun nativeApplyBootPreset()
++    @JvmStatic private external fun nativeSurfaceReleased()
+     @JvmStatic private external fun nativeSetGamepadConnected(connected: Boolean)
+     @JvmStatic private external fun nativeGamepadActivity()
+     @JvmStatic private external fun nativeSetModeLock(lock: Int)
+diff --git a/src/android/app/src/main/jni/quest/lichii_bridge.cpp b/src/android/app/src/main/jni/quest/lichii_bridge.cpp
+index 69f57f5..37a8815 100644
+--- a/src/android/app/src/main/jni/quest/lichii_bridge.cpp
++++ b/src/android/app/src/main/jni/quest/lichii_bridge.cpp
+@@ -117,16 +117,36 @@ public:
+         const auto now = std::chrono::steady_clock::now();
+         if (now - last_sample_ >= std::chrono::milliseconds(500)) {
+             last_sample_ = now;
++            cached_ms_ = -1.0;  // unknown unless this sample yields real work time
+             auto& session = EmulationSession::GetInstance();
+             if (session.IsRunning() && !session.IsPaused()) {
+                 const auto r = session.System().GetAndResetPerfStats();
+-                if (r.frametime > 0.0) cached_ms_ = r.frametime * 1000.0;
++                cached_ms_ = WorkMs(r.frametime * 1000.0, r.emulation_speed);
+             }
+         }
+         return cached_ms_;
+     }
+ 
+ private:
++    // Real work per system frame, with speed-limiter sleeps taken out.
++    // With the speed limiter on, PerfStats' frametime can contain the limiter's sleep, which
++    // pins it near the target frame time and hides both headroom and (mildly) overload. The
++    // limiter only sleeps when emulation is AHEAD of its target, so:
++    //   * limiter off (or multicore, where it never sleeps) -> frametime is pure work;
++    //   * limiter on, falling behind (speed below target) -> no sleeping happens, wall time per
++    //     emulated frame is the work: 16.67 ms / emulation_speed;
++    //   * limiter on, keeping up   -> work is unmeasurable (somewhere below the budget): unknown.
++    // Returns < 0 for unknown, which the governor ignores.
++    static double WorkMs(double frametime_ms, double emulation_speed) {
++        // SpeedLimiter::DoSpeedLimiting returns immediately in multicore mode or with the limit off.
++        if (Settings::values.use_multi_core.GetValue() || !Settings::SpeedLimitEnabled())
++            return frametime_ms > 0.0 ? frametime_ms : -1.0;
++        const double target = Settings::SpeedLimit() / 100.0;
++        if (emulation_speed <= 0.0 || target <= 0.0) return -1.0;
++        if (emulation_speed >= 0.97 * target) return -1.0;
++        return (1000.0 / 60.0) / emulation_speed;
++    }
++
+     uint32_t last_buttons_ = 0;
+     bool port_paused_ = false;
+     std::chrono::steady_clock::time_point last_sample_{};
+diff --git a/src/android/app/src/main/jni/quest/quest_jni.cpp b/src/android/app/src/main/jni/quest/quest_jni.cpp
+index 4ec3aa0..eb4f5df 100644
+--- a/src/android/app/src/main/jni/quest/quest_jni.cpp
++++ b/src/android/app/src/main/jni/quest/quest_jni.cpp
+@@ -29,7 +29,15 @@ JNIEXPORT jboolean JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nat
+     g_cb.on_surface = env->GetStaticMethodID(clazz, "onXrSurface", "(Landroid/view/Surface;)V");
+     g_cb.on_exit = env->GetStaticMethodID(clazz, "onExitRequested", "()V");
+     g_cb.on_mode = env->GetStaticMethodID(clazz, "onModeChanged", "(I)V");
+-    if (!g_cb.on_surface || !g_cb.on_exit || !g_cb.on_mode) return JNI_FALSE;
++    g_cb.on_failed = env->GetStaticMethodID(clazz, "onXrInitFailed", "()V");
++    g_cb.on_exiting = env->GetStaticMethodID(clazz, "onXrHostExiting", "()V");
++    if (!g_cb.on_surface || !g_cb.on_exit || !g_cb.on_mode || !g_cb.on_failed ||
++        !g_cb.on_exiting) {
++        // Almost always R8 stripping the callbacks (see @Keep on QuestBridge).
++        env->DeleteGlobalRef(g_cb.bridge_class);
++        g_cb = {};
++        return JNI_FALSE;
++    }
+ 
+     g_activity = env->NewGlobalRef(activity);
+     g_app = std::make_unique<lq::XrApp>(g_activity, g_cb, lq::GetLichiiBridge(),
+@@ -54,6 +62,17 @@ JNIEXPORT jint JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeS
+     return preset;  // Kotlin saves it so the next game boots at the level that worked
+ }
+ 
++JNIEXPORT void JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeApplyBootPreset(
++    JNIEnv*, jclass) {
++    std::lock_guard lock(g_mutex);  // keeps g_app alive; nativeStop holds it while tearing down
++    if (g_app) g_app->ApplyBootPreset();
++}
++
++JNIEXPORT void JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeSurfaceReleased(
++    JNIEnv*, jclass) {
++    if (g_app) g_app->NotifySurfaceReleased();
++}
++
+ JNIEXPORT void JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeSetGamepadConnected(
+     JNIEnv*, jclass, jboolean connected) {
+     if (g_app) g_app->SetGamepadConnected(connected == JNI_TRUE);
+diff --git a/src/android/app/src/main/jni/quest/xr_app.cpp b/src/android/app/src/main/jni/quest/xr_app.cpp
+index 44ee197..530a84c 100644
+--- a/src/android/app/src/main/jni/quest/xr_app.cpp
++++ b/src/android/app/src/main/jni/quest/xr_app.cpp
+@@ -49,7 +49,7 @@ constexpr ScreenPlacement kFlatScreen{3.0f, 3.2f, -0.15f};  // cinema screen for
+ constexpr ScreenPlacement kVrScreen{1.5f, 1.5f, -0.10f};    // closer screen while holding Touch
+ 
+ // Emulated Switch "system frames" run at 60 Hz; the governor compares real work per frame
+-// against that budget (Lichii's PerfStats frametime excludes idle waiting).
++// against that budget (EmuBridge::SystemFrameMs strips speed-limiter sleeps).
+ constexpr double kSystemFps = 60.0;
+ 
+ XrPerfSettingsLevelEXT ToXr(XrPerfLevel l) {
+@@ -76,8 +76,9 @@ XrApp::~XrApp() = default;
+ // ---- init ------------------------------------------------------------------------------------
+ bool XrApp::Init(JNIEnv* env) {
+     if (!InitInstance() || !InitEgl() || !InitSession() || !InitActions()) return false;
+-    // Boot: everything including internal resolution (Lichii reads it when the game starts).
+-    ApplyPreset(applied_preset_, true);
++    // The emulator settings of the boot preset are NOT applied here: the game's own configuration
++    // has not been loaded yet and would overwrite them. Kotlin calls ApplyBootPreset() after the
++    // config load, right before the game boots.
+     return CreateSurfaceSwapchain(env);
+ }
+ 
+@@ -272,15 +273,17 @@ bool XrApp::CreateSurfaceSwapchain(JNIEnv* env) {
+     // Size is fixed for the session at the user's max preset, so the governor never has to
+     // swap Lichii's surface mid-game. Lower presets render less and FSR fills the gap.
+     const PerfPreset& p = GetPreset(user_max_);
++    // XR_KHR_android_surface_swapchain reserves format, sampleCount, faceCount, arraySize and
++    // mipCount: they must be zero (the Surface's producer, Lichii's Vulkan swapchain, decides).
+     XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+     ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+-    ci.format = 0;  // the Surface's producer (Lichii's Vulkan swapchain) chooses
+-    ci.sampleCount = 1;
++    ci.format = 0;
++    ci.sampleCount = 0;
+     ci.width = static_cast<uint32_t>(p.screen_tex_w);
+     ci.height = static_cast<uint32_t>(p.screen_tex_h);
+-    ci.faceCount = 1;
+-    ci.arraySize = 1;
+-    ci.mipCount = 1;
++    ci.faceCount = 0;
++    ci.arraySize = 0;
++    ci.mipCount = 0;
+     jobject surface = nullptr;
+     XR_CHECK(pfn_surface_swapchain_(session_, &ci, &screen_, &surface));
+     if (!surface) return false;
+@@ -294,6 +297,7 @@ bool XrApp::CreateSurfaceSwapchain(JNIEnv* env) {
+ }
+ 
+ void XrApp::ApplyPreset(PresetId id, bool boot) {
++    std::lock_guard<std::mutex> lock(preset_mutex_);
+     const PerfPreset& p = GetPreset(id);
+     // Lichii reads internal resolution when a game boots, so live changes skip it.
+     emu_->ApplySettings(ToEmulatorSettings(p), boot);
+@@ -323,14 +327,32 @@ bool XrApp::Run() {
+             }
+             Frame(env);
+         }
++        if (runtime_exit_ && !surface_released_) {
++            // The runtime ended the session on its own. Lichii may still be drawing into the
++            // swapchain's Surface: have Java detach it first, then destroy the swapchain. (When
++            // Kotlin asked us to stop, it has already detached before calling nativeStop.)
++            env->CallStaticVoidMethod(cb_.bridge_class, cb_.on_exiting);
++            std::unique_lock<std::mutex> lk(surface_mutex_);
++            surface_cv_.wait_for(lk, std::chrono::seconds(1), [this] { return surface_released_; });
++        }
+     }
+     Shutdown();
+     if (screen_surface_) env->DeleteGlobalRef(screen_surface_);
+     screen_surface_ = nullptr;
++    // Init ran on this worker thread after nativeStart had already returned success.
++    if (!ok) env->CallStaticVoidMethod(cb_.bridge_class, cb_.on_failed);
+     cb_.vm->DetachCurrentThread();
+     return ok;
+ }
+ 
++void XrApp::NotifySurfaceReleased() {
++    {
++        std::lock_guard<std::mutex> lk(surface_mutex_);
++        surface_released_ = true;
++    }
++    surface_cv_.notify_all();
++}
++
+ void XrApp::Shutdown() {
+     emu_->SetPortPause(false);
+     if (session_running_) xrEndSession(session_);
+@@ -373,6 +395,7 @@ void XrApp::PollEvents() {
+                 session_running_ = false;
+             } else if (state_ == XR_SESSION_STATE_EXITING ||
+                        state_ == XR_SESSION_STATE_LOSS_PENDING) {
++                runtime_exit_ = true;
+                 exit_requested_ = true;
+             }
+         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+diff --git a/src/android/app/src/main/jni/quest/xr_app.h b/src/android/app/src/main/jni/quest/xr_app.h
+index 45fd7a4..faf83b3 100644
+--- a/src/android/app/src/main/jni/quest/xr_app.h
++++ b/src/android/app/src/main/jni/quest/xr_app.h
+@@ -15,6 +15,8 @@
+ #include <openxr/openxr_platform.h>
+ 
+ #include <atomic>
++#include <condition_variable>
++#include <mutex>
+ 
+ #include "emu_bridge.h"
+ #include "input_mode_manager.h"
+@@ -35,6 +37,8 @@ struct JavaCallbacks {
+     jmethodID on_surface = nullptr;     // static void onXrSurface(Surface)
+     jmethodID on_exit = nullptr;        // static void onExitRequested()
+     jmethodID on_mode = nullptr;        // static void onModeChanged(int)  0 flat, 1 vr
++    jmethodID on_failed = nullptr;      // static void onXrInitFailed()
++    jmethodID on_exiting = nullptr;     // static void onXrHostExiting()
+ };
+ 
+ class XrApp {
+@@ -51,6 +55,12 @@ public:
+     void SetModeLock(int lock) { pending_mode_lock_ = lock; }  // -1 auto, 0 flat, 1 vr
+     int CurrentPreset() const { return current_preset_.load(); }
+ 
++    // Applies the current preset's emulator settings including internal resolution. Called (from
++    // any thread) once the game's own configuration is loaded, right before it boots.
++    void ApplyBootPreset() { ApplyPreset(static_cast<PresetId>(current_preset_.load()), true); }
++    // Java confirms Lichii no longer writes to the headset surface (see Run()).
++    void NotifySurfaceReleased();
++
+ private:
+     bool Init(JNIEnv* env);
+     bool InitInstance();
+@@ -113,6 +123,12 @@ private:
+     bool pad_neutral_sent_ = true;
+     double start_s_ = 0, last_s_ = 0;
+ 
++    std::mutex preset_mutex_;  // ApplyPreset writes Settings; boot (Java) and governor (XR) race
++    std::mutex surface_mutex_;
++    std::condition_variable surface_cv_;
++    bool surface_released_ = false;
++    std::atomic<bool> runtime_exit_{false};  // the XR runtime ended the session (not RequestExit)
++
+     std::atomic<bool> exit_requested_{false};
+     std::atomic<bool> gamepad_connected_{false};
+     std::atomic<bool> gamepad_activity_{false};
+diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
+index 2feaa31..820f5f9 100644
+--- a/src/lichii/main_window.cpp
++++ b/src/lichii/main_window.cpp
+@@ -4872,12 +4872,21 @@ void MainWindow::StartXrForBoot() {
+                         xr_paused_game = false;
+                         return;
+                     }
++                    // OnPauseGame/OnStartGame clear xr_paused_game for player actions; these
++                    // calls are VR's own.
++                    struct Toggling {
++                        bool& flag;
++                        explicit Toggling(bool& f) : flag(f) { flag = true; }
++                        ~Toggling() { flag = false; }
++                    } toggling{xr_toggling};
+                     if (paused && QtCommon::emu_thread->IsRunning()) {
+                         OnPauseGame();
+                         xr_paused_game = true;
+                         statusBar()->showMessage(tr("VR: no controller in use, game paused"),
+                                                  4000);
+                     } else if (!paused && xr_paused_game) {
++                        // Only resume a pause VR itself made and the player has not touched
++                        // since (a manual pause/resume in between clears xr_paused_game).
+                         xr_paused_game = false;
+                         if (!QtCommon::emu_thread->IsRunning()) {
+                             OnStartGame();
+@@ -4910,6 +4919,11 @@ void MainWindow::StartXrForBoot() {
+ 
+ #endif
+ void MainWindow::OnStartGame() {
++#ifdef LICHII_XR
++    if (!xr_toggling) {
++        xr_paused_game = false; // the player resumed: VR no longer owns the pause
++    }
++#endif
+     PreventOSSleep();
+ 
+     QtCommon::emu_thread->SetRunning(true);
+@@ -4940,6 +4954,11 @@ void MainWindow::OnRestartGame() {
+ }
+ 
+ void MainWindow::OnPauseGame() {
++#ifdef LICHII_XR
++    if (!xr_toggling) {
++        xr_paused_game = false; // the player paused: VR must never resume this game
++    }
++#endif
+     // A resume still waiting for buttons to be let go must not undo this pause later.
+     resume_timer.stop();
+     QtCommon::emu_thread->SetRunning(false);
+@@ -8719,7 +8738,7 @@ void MainWindow::UpdateStatusBar() {
+     auto results = QtCommon::system->GetAndResetPerfStats();
+ #ifdef LICHII_XR
+     if (xr_host) {
+-        xr_host->OnPerfStats(results.frametime);
++        xr_host->OnPerfStats(results.frametime, results.emulation_speed);
+         xr_host->PollDevices();
+     }
+ #endif
+diff --git a/src/lichii/main_window.h b/src/lichii/main_window.h
+index d0270fd..2fee5cb 100644
+--- a/src/lichii/main_window.h
++++ b/src/lichii/main_window.h
+@@ -652,7 +652,8 @@ private:
+ #ifdef LICHII_XR
+     // VR port (PC VR / Steam Frame): created at the first game boot, see lichii/xr/xr_host.h.
+     std::unique_ptr<lq::XrHost> xr_host;
+-    bool xr_paused_game = false;
++    bool xr_paused_game = false; // the game is paused by VR (and nothing else)
++    bool xr_toggling = false;    // VR itself is pausing/resuming: not a player action
+     void StartXrForBoot();
+ #endif
+ 
+diff --git a/src/lichii/xr/PCVR.md b/src/lichii/xr/PCVR.md
+index b324662..aa9efbf 100644
+--- a/src/lichii/xr/PCVR.md
++++ b/src/lichii/xr/PCVR.md
+@@ -29,6 +29,17 @@ build's `com.oculus` intents and Meta-only extensions will not apply there.
+ 
+ ## Build
+ 
++The PC VR port is delivered as a patch on top of the Lichii source tree. Apply it first: without it
++`LICHII_XR` and `src/lichii/xr` do not exist.
++
++```
++cd <lichii source root>
++git am /path/to/lichii-vr-all-in-one.patch      # or: git apply --index /path/to/lichii-vr-all-in-one.patch
++```
++
++`lichii-vr-all-in-one.patch` carries both the Quest port and this one, so use it on a tree that
++has neither. If the Quest port is already applied, apply only `lichii-pcvr-steamframe.patch`.
++
+ You need the OpenXR loader development package:
+ 
+ | Platform | Install |
+diff --git a/src/lichii/xr/xr_host.cpp b/src/lichii/xr/xr_host.cpp
+index feaf2f5..73b4ec3 100644
+--- a/src/lichii/xr/xr_host.cpp
++++ b/src/lichii/xr/xr_host.cpp
+@@ -12,6 +12,7 @@
+ #include <string>
+ 
+ #include "common/logging.h"
++#include "common/param_package.h"
+ #include "common/settings.h"
+ #include "core/core.h"
+ #include "hid_core/frontend/emulated_controller.h"
+@@ -49,6 +50,19 @@ bool IsGamepadEngine(const std::string& engine) {
+     return engine == "sdl" || engine == "joycon" || engine == "gcpad";
+ }
+ 
++// Keyboard-only play: a keyboard counts as the "gamepad" while player 1 is actually mapped to it
++// (a keyboard device always exists, so its mere presence says nothing). Without this, a player
++// with no controller would be paused forever in the headset.
++bool PlayerOneUsesKeyboard() {
++    const auto& p1 = Settings::values.players.GetValue()[0];
++    for (const auto& binding : p1.buttons) {
++        if (Common::ParamPackage{binding}.Get("engine", "") == "keyboard") {
++            return true;
++        }
++    }
++    return false;
++}
++
+ // The XR thread is the only thread that feeds the virtual gamepad; controller callbacks
+ // arriving on any other thread are real gamepad (or keyboard) input.
+ thread_local bool tls_is_xr_thread = false;
+@@ -78,6 +92,9 @@ public:
+         : system_(system), input_(input), set_paused_(std::move(set_paused)) {}
+ 
+     std::atomic<bool> running{false};
++    // Set when the host gives up on a stuck XR thread: every call from it becomes a no-op, so it
++    // can never touch input, HID or settings after Stop() has returned.
++    std::atomic<bool> detached{false};
+     std::atomic<bool> gamepad_connected{false};
+     std::atomic<bool> gamepad_activity{false};
+     std::atomic<double> frame_ms{-1.0};
+@@ -85,6 +102,9 @@ public:
+     bool IsRunning() override { return running; }
+ 
+     void SetPadState(int player, const SwitchPadState& s, double dt_s) override {
++        if (detached) {
++            return;
++        }
+         auto* pad = input_.GetVirtualGamepad();
+         const std::size_t port = static_cast<std::size_t>(player);
+         const uint32_t changed = s.buttons ^ last_buttons_;
+@@ -107,6 +127,9 @@ public:
+     }
+ 
+     void ResetPad(int player) override {
++        if (detached) {
++            return;
++        }
+         auto* pad = input_.GetVirtualGamepad();
+         const std::size_t port = static_cast<std::size_t>(player);
+         for (const auto& m : kButtons) {
+@@ -120,7 +143,7 @@ public:
+     // Desktop meaning: low = left Joy-Con side -> left hand, high = right side -> right hand.
+     void GetRumble(int player, float& left, float& right) override {
+         left = right = 0.0f;
+-        if (player != 0 || !running) {
++        if (player != 0 || !running || detached) {
+             return;
+         }
+         auto& hid = system_.HIDCore();
+@@ -137,13 +160,23 @@ public:
+     }
+ 
+     void SetPortPause(bool paused) override {
++        if (detached) {
++            return;
++        }
+         if (paused != port_paused_ && set_paused_) {
+             set_paused_(paused);
+         }
+         port_paused_ = paused;
+     }
+ 
++    // Preset values are temporary. They are written to the settings' CUSTOM (per-game) slot, which
++    // normal config saves never write, and the previous state is restored by RestoreSettings().
++    // Settings without a custom slot (not Switchable) cannot be kept out of a config save, so
++    // they are left alone.
+     void ApplySettings(const SettingsMap& s, bool include_resolution) override {
++        if (detached) {
++            return;
++        }
+         std::scoped_lock lock{settings_mutex_};
+         auto& by_key = Settings::values.linkage.by_key;
+         for (const auto& [key, value] : s) {
+@@ -154,18 +187,33 @@ public:
+             if (it == by_key.end() || !it->second) {
+                 continue;
+             }
+-            originals_.try_emplace(key, it->second->ToStringGlobal());
+-            it->second->LoadString(value);
++            Settings::BasicSetting* setting = it->second;
++            if (!setting->Switchable()) {
++                LOG_DEBUG(Frontend, "[VR] preset key '{}' has no custom slot, skipped", key);
++                continue;
++            }
++            const auto [saved, inserted] = originals_.try_emplace(key);
++            if (inserted) {
++                saved->second.was_global = setting->UsingGlobal();
++                saved->second.value = setting->ToString();
++            }
++            setting->SetGlobal(false); // from here on the custom slot is in effect
++            setting->LoadString(value);
+         }
+     }
+ 
+     void RestoreSettings() {
+         std::scoped_lock lock{settings_mutex_};
+         auto& by_key = Settings::values.linkage.by_key;
+-        for (const auto& [key, value] : originals_) {
+-            if (const auto it = by_key.find(key); it != by_key.end() && it->second) {
+-                it->second->LoadString(value);
++        for (const auto& [key, saved] : originals_) {
++            const auto it = by_key.find(key);
++            if (it == by_key.end() || !it->second) {
++                continue;
++            }
++            if (!saved.was_global) {
++                it->second->LoadString(saved.value); // a per-game custom value was in effect
+             }
++            it->second->SetGlobal(saved.was_global);
+         }
+         originals_.clear();
+     }
+@@ -179,7 +227,18 @@ private:
+     uint32_t last_buttons_ = 0;
+     bool port_paused_ = false;
+     std::mutex settings_mutex_;
+-    std::map<std::string, std::string> originals_;
++    struct SavedSetting {
++        std::string value;     // effective value before VR touched it
++        bool was_global = true; // whether the global slot was the effective one
++    };
++    std::map<std::string, SavedSetting> originals_;
++};
++
++// Hooks as seen by one XR session. Stop() clears `live`, so a thread that is abandoned (and may
++// still fire callbacks later) can never call into a MainWindow that has moved on.
++struct SessionHooks {
++    XrHost::Hooks hooks;
++    std::atomic<bool> live{true};
+ };
+ 
+ XrHost::XrHost(Core::System& system, InputCommon::InputSubsystem& input, Hooks hooks)
+@@ -194,7 +253,12 @@ bool XrHost::BeforeLoad() {
+     if (const char* e = std::getenv("LICHII_XR"); e && std::string{e} == "0") {
+         return false;
+     }
+-    bridge_ = std::make_unique<DesktopBridge>(system_, input_, hooks_.set_paused);
++    session_hooks_ = std::make_shared<SessionHooks>();
++    session_hooks_->hooks = hooks_;
++    bridge_ = std::make_unique<DesktopBridge>(
++        system_, input_, [box = session_hooks_](bool paused) {
++            if (box->live && box->hooks.set_paused) box->hooks.set_paused(paused);
++        });
+     PollDevices();
+ 
+ #if defined(__aarch64__) || defined(_M_ARM64)
+@@ -211,11 +275,11 @@ bool XrHost::BeforeLoad() {
+     auto ready_future = ready.get_future();
+     auto ready_ptr = std::make_shared<std::promise<bool>>(std::move(ready));
+     cb.on_init_result = [ready_ptr](bool ok) { ready_ptr->set_value(ok); };
+-    cb.on_exit = [this] {
+-        if (hooks_.stop_game) hooks_.stop_game();
++    cb.on_exit = [box = session_hooks_] {
++        if (box->live && box->hooks.stop_game) box->hooks.stop_game();
+     };
+-    cb.on_mode = [this](PlayMode m) {
+-        if (hooks_.mode_changed) hooks_.mode_changed(m == PlayMode::VR);
++    cb.on_mode = [box = session_hooks_](PlayMode m) {
++        if (box->live && box->hooks.mode_changed) box->hooks.mode_changed(m == PlayMode::VR);
+     };
+ 
+     app_ = std::make_unique<XrDesktopApp>(std::move(cb), bridge_.get(), start, user_max);
+@@ -228,9 +292,11 @@ bool XrHost::BeforeLoad() {
+     bridge_->running = true;
+ 
+     XrDesktopApp* app = app_.get();
+-    thread_ = std::thread([app] {
++    thread_done_ = std::make_shared<std::atomic<bool>>(false);
++    thread_ = std::thread([app, done = thread_done_] {
+         tls_is_xr_thread = true;
+         app->Run();
++        *done = true;
+     });
+ 
+     // xrCreateInstance can start SteamVR, which takes a few seconds on a cold start.
+@@ -289,23 +355,68 @@ void XrHost::Stop() {
+             callback_keys_[i] = -1;
+         }
+     }
++    if (session_hooks_) {
++        session_hooks_->live = false; // no more callbacks into MainWindow from this session
++    }
+     if (app_) {
+         app_->RequestExit();
+     }
++    bool abandoned = false;
+     if (thread_.joinable()) {
+-        thread_.join();
++        // xrWaitFrame & co. can hang inside a misbehaving runtime: never wait forever on the
++        // thread that runs them (this is called from the UI thread, at boot and at shutdown).
++        constexpr auto kStopWait = std::chrono::seconds(2);
++        const auto deadline = std::chrono::steady_clock::now() + kStopWait;
++        while (!*thread_done_ && std::chrono::steady_clock::now() < deadline) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(5));
++        }
++        if (*thread_done_) {
++            thread_.join();
++        } else {
++            LOG_ERROR(Frontend, "[VR] XR thread did not exit within {} s; abandoning it",
++                      kStopWait.count());
++            abandoned = true;
++            if (bridge_) {
++                bridge_->detached = true; // everything it still calls is now a no-op
++            }
++            thread_.detach();
++        }
+     }
+-    app_.reset();
++    thread_done_.reset();
++    session_hooks_.reset();
+     if (bridge_) {
+         bridge_->running = false;
+         bridge_->RestoreSettings();
++    }
++    if (abandoned) {
++        // The stuck thread still holds pointers to the app and the bridge: leak them (a few
++        // hundred bytes, once) instead of freeing memory under it.
++        (void)app_.release();
++        (void)bridge_.release();
++    } else {
++        app_.reset();
+         bridge_.reset();
+     }
+ }
+ 
+-void XrHost::OnPerfStats(double frametime_s) {
+-    if (bridge_ && frametime_s > 0.0) {
+-        bridge_->frame_ms = frametime_s * 1000.0;
++// Real work per emulated frame, speed-limiter sleeps excluded (the governor would otherwise see
++// a frame time pinned at the target and never find headroom). The limiter only sleeps when
++// emulation is ahead of its target, and never in multicore mode or with the limit off.
++static double WorkMs(double frametime_s, double emulation_speed) {
++    const double frametime_ms = frametime_s * 1000.0;
++    if (Settings::values.use_multi_core.GetValue() || !Settings::SpeedLimitEnabled()) {
++        return frametime_ms > 0.0 ? frametime_ms : -1.0;
++    }
++    const double target = Settings::SpeedLimit() / 100.0;
++    if (emulation_speed <= 0.0 || target <= 0.0 || emulation_speed >= 0.97 * target) {
++        return -1.0; // keeping up while limited: work is somewhere below the budget, unknown
++    }
++    return (1000.0 / 60.0) / emulation_speed; // behind target: nothing slept, wall time = work
++}
++
++void XrHost::OnPerfStats(double frametime_s, double emulation_speed) {
++    if (bridge_) {
++        bridge_->frame_ms = WorkMs(frametime_s, emulation_speed);
+     }
+ }
+ 
+@@ -320,6 +431,9 @@ void XrHost::PollDevices() {
+             break;
+         }
+     }
++    if (!connected) {
++        connected = PlayerOneUsesKeyboard();
++    }
+     bridge_->gamepad_connected = connected;
+     if (app_) {
+         app_->SetGamepadConnected(connected);
+diff --git a/src/lichii/xr/xr_host.h b/src/lichii/xr/xr_host.h
+index 2262b31..3e46a59 100644
+--- a/src/lichii/xr/xr_host.h
++++ b/src/lichii/xr/xr_host.h
+@@ -28,6 +28,7 @@ namespace lq {
+ 
+ class XrDesktopApp;
+ class DesktopBridge;
++struct SessionHooks;
+ enum class PlayMode;
+ 
+ class XrHost {
+@@ -47,10 +48,13 @@ public:
+     /// Game is running: start listening for physical gamepad input.
+     void OnGameStarted();
+     /// Game stopped (or failed to load): stop VR and restore settings. Safe to call repeatedly.
++    /// Waits at most a couple of seconds for the XR thread (a runtime call can hang); a thread
++    /// that will not exit is abandoned, so the desktop never freezes on it.
+     void Stop();
+ 
+-    /// From the status bar's perf sample (seconds per emulated frame).
+-    void OnPerfStats(double frametime_s);
++    /// From the status bar's perf sample: seconds per emulated frame, and the emulation speed
++    /// (1.0 = real time), which tells real work apart from speed-limiter sleeps.
++    void OnPerfStats(double frametime_s, double emulation_speed);
+     /// Called about once a second on the UI thread: refreshes "is a gamepad connected".
+     void PollDevices();
+ 
+@@ -63,6 +67,8 @@ private:
+     std::unique_ptr<DesktopBridge> bridge_;
+     std::unique_ptr<XrDesktopApp> app_;
+     std::thread thread_;
++    std::shared_ptr<std::atomic<bool>> thread_done_;
++    std::shared_ptr<SessionHooks> session_hooks_;
+     int callback_keys_[2] = {-1, -1};
+ };
+ 
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index c656606..6b4a375 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -311,7 +311,16 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
+ 
+     RenderAppletCaptureLayer(framebuffers);
+ 
++    // The headset mirror does not depend on the desktop window: keep feeding it while the window
++    // is minimized or hidden.
++    const bool xr_mirrored = RenderXrMirror(framebuffers);
++
+     if (!render_window.IsShown()) {
++        if (xr_mirrored) {
++            // Nothing presents while hidden, so submit the mirror's work ourselves or its
++            // readbacks would never complete.
++            scheduler.Flush();
++        }
+         return;
+     }
+ 
+@@ -319,7 +328,6 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
+         VideoCommon::StutterTrace::OnPresent();
+     }
+     RenderScreenshot(framebuffers);
+-    RenderXrMirror(framebuffers);
+     const auto acquiring = trace ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
+     Frame* frame = [this] {
+@@ -547,11 +555,11 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig>
+     renderer_settings.screenshot_requested = false;
+ }
+ 
+-void RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers) {
++bool RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers) {
+     u32 width = 0;
+     u32 height = 0;
+     if (!VideoCore::XrMirror::Wanted(width, height)) {
+-        return;
++        return false;
+     }
+     // Publish every readback the GPU has finished since the last frame.
+     for (auto& readback : xr_readback) {
+@@ -565,7 +573,7 @@ void RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> fr
+     auto& readback = xr_readback[xr_next];
+     if (readback.pending) {
+         // The GPU is three frames behind: skip the mirror this frame rather than wait.
+-        return;
++        return false;
+     }
+     if (!readback.buffer || readback.width != width || readback.height != height) {
+         readback.buffer = CreateWrappedBuffer(memory_allocator,
+@@ -577,16 +585,17 @@ void RendererVulkan::RenderXrMirror(std::span<const Tegra::FramebufferConfig> fr
+     // Same path as screenshots: SDR, the user's upscaler (FSR on the low presets), RGBA8 bytes
+     // that the VR host copies straight into an sRGB swapchain image.
+     const auto layout = Layout::DefaultFrameLayout(width, height);
+-    blit_xr.DrawToFrame(device, rasterizer, &xr_frame, framebuffers, layout, 1,
++    blit_xr.DrawToFrame(device, rasterizer, &readback.frame, framebuffers, layout, 1,
+                         VK_FORMAT_R8G8B8A8_UNORM, CaptureHdrPresent());
+     scheduler.RequestOutsideRenderPassOperationContext();
+-    scheduler.Record([image = *xr_frame.image, buffer = *readback.buffer, width,
++    scheduler.Record([image = *readback.frame.image, buffer = *readback.buffer, width,
+                       height](vk::CommandBuffer cmdbuf) {
+         DownloadColorImage(cmdbuf, image, buffer, VkExtent3D{width, height, 1});
+     });
+     readback.tick = scheduler.CurrentTick();
+     readback.pending = true;
+     xr_next = (xr_next + 1) % xr_readback.size();
++    return true;
+ }
+ 
+ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.h b/src/video_core/renderer_vulkan/renderer_vulkan.h
+index a891ea9..70123c6 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.h
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.h
+@@ -116,7 +116,8 @@ private:
+     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
+     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
+     /// VR port: composites the frame for the OpenXR host and reads it back without stalling.
+-    void RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers);
++    // Returns true if it recorded work for the VR host.
++    bool RenderXrMirror(std::span<const Tegra::FramebufferConfig> framebuffers);
+ 
+     std::vector<Tegra::FramebufferConfig> applet_capture_layers;
+     std::vector<Tegra::FramebufferConfig> screenshot_layer_scratch;
+@@ -168,13 +169,15 @@ private:
+     // VR port: frames for the OpenXR host. Each download buffer is published once the GPU tick
+     // it was recorded on has finished, so the renderer never waits for a readback.
+     struct XrReadback {
++        // One blit target per readback slot: a slot is only reused once its readback has been
++        // published, so the GPU can never still be copying out of an image that is redrawn.
++        Frame frame{};
+         vk::Buffer buffer;
+         u64 tick = 0;
+         u32 width = 0;
+         u32 height = 0;
+         bool pending = false;
+     };
+-    Frame xr_frame{};
+     std::array<XrReadback, 3> xr_readback{};
+     size_t xr_next = 0;
+ };
+diff --git a/src/xr_common/emu_bridge.h b/src/xr_common/emu_bridge.h
+index e828805..3f7cec8 100644
+--- a/src/xr_common/emu_bridge.h
++++ b/src/xr_common/emu_bridge.h
+@@ -19,7 +19,9 @@ public:
+     // Pauses only on the port's behalf; never resumes a pause the user made in Lichii's menu.
+     virtual void SetPortPause(bool paused) = 0;
+     virtual void ApplySettings(const SettingsMap& s, bool include_resolution) = 0;
+-    // Milliseconds of real work per emulated 60 Hz system frame (excludes waiting). <0 = unknown.
++    // Milliseconds of real work per emulated 60 Hz system frame. Must exclude speed-limiter sleeps
++    // (the governor treats a pinned, slept-up frame time as "no headroom"). <0 = unknown, and the
++    // governor then neither steps down nor up.
+     virtual double SystemFrameMs() = 0;
+ };
+ 
+diff --git a/src/xr_common/input_mode_manager.cpp b/src/xr_common/input_mode_manager.cpp
+index 2625eab..a92339f 100644
+--- a/src/xr_common/input_mode_manager.cpp
++++ b/src/xr_common/input_mode_manager.cpp
+@@ -7,7 +7,8 @@ ModeResult InputModeManager::Update(const ModeInputs& in) {
+ 
+     if (!started_) {
+         started_ = true;
+-        mode_ = in.gamepad_connected ? PlayMode::Flat : PlayMode::VR;
++        // A mode lock set before the first update wins over the startup default.
++        if (!locked_) mode_ = in.gamepad_connected ? PlayMode::Flat : PlayMode::VR;
+         last_switch_s_ = in.now_s;
+         r.changed = true;
+         r.reason = ModeReason::Startup;
+diff --git a/src/xr_common/tests/test_core.cpp b/src/xr_common/tests/test_core.cpp
+index cc48f9a..bb89c35 100644
+--- a/src/xr_common/tests/test_core.cpp
++++ b/src/xr_common/tests/test_core.cpp
+@@ -43,6 +43,18 @@ static int TestModes() {
+     in.now_s = 5; in.touch_tracked = false;
+     CHECK(m.Update(in).pause_requested);
+ 
++    // A lock made before the first update survives the startup default.
++    InputModeManager m3;
++    m3.Lock(PlayMode::VR);
++    ModeInputs in3; in3.gamepad_connected = true; in3.touch_tracked = true;
++    CHECK(m3.Update(in3).mode == PlayMode::VR);
++    in3.now_s = 5; in3.gamepad_activity = true;
++    CHECK(m3.Update(in3).mode == PlayMode::VR);
++    InputModeManager m3b;
++    m3b.Lock(PlayMode::Flat);
++    ModeInputs in3b; in3b.touch_tracked = true;  // no gamepad
++    CHECK(m3b.Update(in3b).mode == PlayMode::Flat);
++
+     // No gamepad at startup -> VR.
+     InputModeManager m2;
+     ModeInputs in2; in2.touch_tracked = true;
+diff --git a/src/hid_core/frontend/emulated_controller.cpp b/src/hid_core/frontend/emulated_controller.cpp
+--- a/src/hid_core/frontend/emulated_controller.cpp
++++ b/src/hid_core/frontend/emulated_controller.cpp
+@@ -1320,13 +1320,16 @@
+         return false;
+     }
+ 
+-    // Skip duplicated vibrations
+-    if (last_vibration_value[index] == vibration) {
+-        return Settings::values.vibration_enabled.GetValue();
++    {
++        // Read by other threads through GetActualVibrationValue (e.g. the VR host's rumble).
++        std::scoped_lock lock{vibration_mutex};
++        // Skip duplicated vibrations
++        if (last_vibration_value[index] == vibration) {
++            return Settings::values.vibration_enabled.GetValue();
++        }
++        last_vibration_value[index] = vibration;
+     }
+ 
+-    last_vibration_value[index] = vibration;
+-
+     if (!Settings::values.vibration_enabled) {
+         return false;
+     }
+@@ -1381,6 +1384,7 @@
+     if (device_index >= DeviceIndex::MaxDeviceIndex) {
+         return Core::HID::DEFAULT_VIBRATION_VALUE;
+     }
++    std::scoped_lock lock{vibration_mutex};
+     return last_vibration_value[static_cast<std::size_t>(device_index)];
+ }
+ 
+diff --git a/src/hid_core/frontend/emulated_controller.h b/src/hid_core/frontend/emulated_controller.h
+--- a/src/hid_core/frontend/emulated_controller.h
++++ b/src/hid_core/frontend/emulated_controller.h
+@@ -622,6 +622,7 @@
+     std::size_t nfc_handles{0};
+     std::array<VibrationValue, 2> last_vibration_value{DEFAULT_VIBRATION_VALUE,
+                                                        DEFAULT_VIBRATION_VALUE};
++    mutable std::mutex vibration_mutex; // guards last_vibration_value
+     std::array<std::chrono::steady_clock::time_point, 2> last_vibration_timepoint{};
+ 
+     // Atomically synched values
+-- 
+2.43.0
+

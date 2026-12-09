@@ -497,8 +497,19 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
                                     completeViewSetup()
 
+                                    // On Quest the output surface is the headset's, not the
+                                    // SurfaceView's. emulationState only exists now, so hook up
+                                    // the listeners (this replays the headset surface).
+                                    installQuestListeners()
+
                                     // For intent launches, check if surface is ready and start emulation
                                     binding.root.post {
+                                        if (_binding == null) return@post
+                                        if (QuestBridge.usesHeadsetSurface) {
+                                            // The listener above (or the XR session's own surface
+                                            // callback) starts it through onRenderSurface.
+                                            return@post
+                                        }
                                         if (binding.surfaceEmulation.holder.surface?.isValid == true && !emulationStarted) {
                                             emulationStarted = true
                                             emulationState.newSurface(
@@ -613,22 +624,40 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         return binding.root
     }
 
+    /**
+     * Quest flavor: route the headset surface (and exit / host-failure events) to this fragment.
+     * Needs [emulationState], which an EmuReady launch only creates later, so that path calls this
+     * again once its game setup finishes. Installing the surface listener replays the current
+     * headset surface, so it does not matter whether the surface or the listener came first.
+     */
+    private fun installQuestListeners() {
+        if (!QuestBridge.isActive || !this::emulationState.isInitialized) return
+        QuestBridge.hostFailedListener = {
+            // The XR host could not start: the SurfaceView (ignored while the headset surface was
+            // expected) becomes the render target after all.
+            if (_binding != null && !emulationStarted) {
+                binding.surfaceEmulation.holder.surface?.takeIf { it.isValid }?.let {
+                    onRenderSurface(it)
+                }
+            }
+        }
+        QuestBridge.surfaceListener = { surface -> onRenderSurface(surface) }
+        // Menu + right stick click in VR: same as the in-game menu's Exit.
+        QuestBridge.exitListener = {
+            clearPausedFrame()
+            emulationState.stop()
+            NativeConfig.reloadGlobalConfig()
+            emulationViewModel.setIsEmulationStopping(true)
+        }
+    }
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         if (requireActivity().isFinishing) {
             return
         }
 
-        if (QuestBridge.isActive && this::emulationState.isInitialized) {
-            QuestBridge.surfaceListener = { surface -> onRenderSurface(surface) }
-            // Menu + right stick click in VR: same as the in-game menu's Exit.
-            QuestBridge.exitListener = {
-                clearPausedFrame()
-                emulationState.stop()
-                NativeConfig.reloadGlobalConfig()
-                emulationViewModel.setIsEmulationStopping(true)
-            }
-        }
+        installQuestListeners()
 
         if (args.overlayGamelessEditMode) {
             setupOverlayGamelessEditMode()
@@ -1487,6 +1516,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         if (QuestBridge.isActive) {
             QuestBridge.surfaceListener = null
             QuestBridge.exitListener = null
+            QuestBridge.hostFailedListener = null
         }
         amiiboLoadJob?.cancel()
         amiiboLoadJob = null
@@ -1933,7 +1963,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.debug("[EmulationFragment] Surface changed. Resolution: " + width + "x" + height)
         // On Quest, Lichii draws into the headset compositor's surface (QuestBridge), not this view.
-        if (QuestBridge.isActive) return
+        if (QuestBridge.usesHeadsetSurface) return
         onRenderSurface(holder.surface)
     }
 
@@ -1967,7 +1997,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (QuestBridge.isActive) return // the headset surface lives as long as the XR session
+        if (QuestBridge.usesHeadsetSurface) return // the headset surface lives as long as the XR session
         if (this::emulationState.isInitialized && !hasNewerEmulationFragment()) {
             emulationState.clearSurface()
         }
@@ -2388,6 +2418,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             emulationThread.join()
             emulationThread = Thread({
                 Log.debug("[EmulationFragment] Starting emulation thread.")
+                QuestBridge.applyBootPreset()
                 NativeLibrary.run(gamePath, programIndex, false)
             }, "NativeEmulation")
             emulationThread.start()
@@ -2455,6 +2486,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                     NativeLibrary.surfaceChanged(currentSurface)
                     emulationThread = Thread({
                         Log.debug("[EmulationFragment] Starting emulation thread.")
+                        // Game config is loaded by now; apply the Quest preset on top of it.
+                        QuestBridge.applyBootPreset()
                         NativeLibrary.run(gamePath, programIndex, true)
                     }, "NativeEmulation")
                     emulationThread.start()

@@ -29,7 +29,15 @@ JNIEXPORT jboolean JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nat
     g_cb.on_surface = env->GetStaticMethodID(clazz, "onXrSurface", "(Landroid/view/Surface;)V");
     g_cb.on_exit = env->GetStaticMethodID(clazz, "onExitRequested", "()V");
     g_cb.on_mode = env->GetStaticMethodID(clazz, "onModeChanged", "(I)V");
-    if (!g_cb.on_surface || !g_cb.on_exit || !g_cb.on_mode) return JNI_FALSE;
+    g_cb.on_failed = env->GetStaticMethodID(clazz, "onXrInitFailed", "()V");
+    g_cb.on_exiting = env->GetStaticMethodID(clazz, "onXrHostExiting", "()V");
+    if (!g_cb.on_surface || !g_cb.on_exit || !g_cb.on_mode || !g_cb.on_failed ||
+        !g_cb.on_exiting) {
+        // Almost always R8 stripping the callbacks (see @Keep on QuestBridge).
+        env->DeleteGlobalRef(g_cb.bridge_class);
+        g_cb = {};
+        return JNI_FALSE;
+    }
 
     g_activity = env->NewGlobalRef(activity);
     g_app = std::make_unique<lq::XrApp>(g_activity, g_cb, lq::GetLichiiBridge(),
@@ -52,6 +60,17 @@ JNIEXPORT jint JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeS
     g_activity = nullptr;
     g_cb = {};
     return preset;  // Kotlin saves it so the next game boots at the level that worked
+}
+
+JNIEXPORT void JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeApplyBootPreset(
+    JNIEnv*, jclass) {
+    std::lock_guard lock(g_mutex);  // keeps g_app alive; nativeStop holds it while tearing down
+    if (g_app) g_app->ApplyBootPreset();
+}
+
+JNIEXPORT void JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeSurfaceReleased(
+    JNIEnv*, jclass) {
+    if (g_app) g_app->NotifySurfaceReleased();
 }
 
 JNIEXPORT void JNICALL Java_io_github_zortos293_lichii_quest_QuestBridge_nativeSetGamepadConnected(

@@ -6,6 +6,21 @@ Lichii ships no games, keys or firmware. Dump your own.
 
 ## Build
 
+The Quest port is delivered as a patch on top of the Lichii source tree. Apply it first: without it
+there is no `quest` flavor and none of the files below exist.
+
+```
+cd <lichii source root>
+git am /path/to/lichii-vr-all-in-one.patch      # or: git apply --index /path/to/lichii-vr-all-in-one.patch
+```
+
+`lichii-vr-all-in-one.patch` contains this Quest port and the PC VR / Steam Frame port (that half
+is only compiled with `LICHII_XR=ON`). Apply it to a tree that does not have either part yet; to
+add only the PC VR half to a tree that already has the Quest port, use
+`lichii-pcvr-steamframe.patch` instead.
+
+Then build the APK:
+
 ```
 cd src/android
 ./gradlew assembleQuestRelease        # or assembleQuestDebug

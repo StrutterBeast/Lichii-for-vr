@@ -12,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.InputDevice
 import android.view.Surface
+import androidx.annotation.Keep
+import io.github.zortos293.lichii.NativeLibrary
 import io.github.zortos293.lichii.BuildConfig
 import io.github.zortos293.lichii.utils.Log
 
@@ -24,6 +26,9 @@ import io.github.zortos293.lichii.utils.Log
  *  - VR mode: pick up the Touch controllers. Touch is mapped to a Switch Pro Controller.
  *  - Menu + right stick click quits back to the game list.
  */
+// @Keep: release builds run R8, which would otherwise rename/strip the methods the native side
+// looks up by name (onXrSurface, onExitRequested, ...), making nativeStart fail.
+@Keep
 object QuestBridge : InputManager.InputDeviceListener {
     /** True only in the quest flavor (native side compiled with -DLICHII_QUEST=ON). */
     @JvmStatic
@@ -35,22 +40,36 @@ object QuestBridge : InputManager.InputDeviceListener {
     private const val OCULUS_VENDOR_ID = 0x2833
 
     private val main = Handler(Looper.getMainLooper())
-    private var running = false
+    @Volatile private var running = false
     private var activity: Activity? = null
     private var inputManager: InputManager? = null
 
-    private var pendingSurface: Surface? = null
+    /**
+     * The surface the XR session handed out. Kept for the whole session (not consumed) so a
+     * replacement EmulationFragment (ROM swap, recreation) can be given the same surface.
+     * Main thread only.
+     */
+    private var currentSurface: Surface? = null
 
     /** Set by EmulationFragment: receives the headset surface instead of the SurfaceView's. */
     var surfaceListener: ((Surface) -> Unit)? = null
         set(value) {
             field = value
-            val s = pendingSurface
-            if (value != null && s != null) {
-                pendingSurface = null
-                value(s)
-            }
+            val s = currentSurface
+            if (value != null && s != null && s.isValid) value(s) // replay to every new listener
         }
+
+    /** Set by EmulationFragment: the XR host failed to start, so render to the SurfaceView. */
+    var hostFailedListener: (() -> Unit)? = null
+
+    /** True while the headset compositor, not the fragment's SurfaceView, supplies the surface. */
+    val usesHeadsetSurface: Boolean
+        get() = isActive && running
+
+    /** True while Touch controllers drive player 1 (VR mode); the headset's own sensors must not. */
+    @Volatile
+    var isVrMode: Boolean = false
+        private set
 
     /** Set by EmulationActivity: Menu + R3 in VR. */
     var exitListener: (() -> Unit)? = null
@@ -77,20 +96,44 @@ object QuestBridge : InputManager.InputDeviceListener {
         refreshGamepads()
     }
 
-    fun stop() {
+    fun stop() = shutdown(savePreset = true)
+
+    private fun shutdown(savePreset: Boolean) {
         if (!running) return
         running = false
         inputManager?.unregisterInputDeviceListener(this)
         inputManager = null
+        // Lichii must stop writing to the headset surface before the XR session and its
+        // swapchain are destroyed.
+        detachSurface()
         val preset = nativeStop()
         activity?.let {
-            if (preset >= 0) {
+            if (savePreset && preset >= 0) {
                 it.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                     .putInt(KEY_PRESET, preset).apply()
             }
         }
         activity = null
-        pendingSurface = null
+        isVrMode = false
+    }
+
+    /** Detaches Lichii's renderer from the headset surface (main thread). */
+    private fun detachSurface() {
+        if (currentSurface != null && NativeLibrary.isRunning()) {
+            if (!NativeLibrary.isPaused()) NativeLibrary.pauseEmulation()
+            NativeLibrary.surfaceDestroyed()
+        }
+        currentSurface = null
+    }
+
+    /**
+     * Applies the performance preset's emulator settings. Call after the game's configuration has
+     * been loaded and right before the game boots (it would otherwise be overwritten by the
+     * per-game config load, and resolution is only read at boot). Safe from any thread.
+     */
+    @JvmStatic
+    fun applyBootPreset() {
+        if (running) nativeApplyBootPreset()
     }
 
     /** 0 Potato, 1 Low, 2 Balanced, 3 High. Takes effect next game. */
@@ -146,28 +189,60 @@ object QuestBridge : InputManager.InputDeviceListener {
 
     // ---- called from native (XR thread) ------------------------------------------------------
 
+    @Keep
     @JvmStatic
     fun onXrSurface(surface: Surface) {
         main.post {
-            val l = surfaceListener
-            if (l != null) l(surface) else pendingSurface = surface
+            currentSurface = surface
+            surfaceListener?.invoke(surface)
         }
     }
 
+    @Keep
     @JvmStatic
     fun onExitRequested() {
         main.post { exitListener?.invoke() }
     }
 
+    @Keep
     @JvmStatic
     fun onModeChanged(mode: Int) {
+        isVrMode = mode == 1
         main.post { modeListener?.invoke(mode) }
+    }
+
+    /** The XR worker could not initialize (it starts asynchronously after nativeStart returned). */
+    @Keep
+    @JvmStatic
+    fun onXrInitFailed() {
+        main.post {
+            if (!running) return@post
+            Log.error("[Quest] OpenXR host failed to initialize; falling back to the 2D surface")
+            shutdown(savePreset = false)
+            hostFailedListener?.invoke()
+        }
+    }
+
+    /**
+     * The XR runtime ended the session on its own (headset removed for good, runtime loss). The
+     * native side waits briefly for [nativeSurfaceReleased] before destroying the swapchain.
+     */
+    @Keep
+    @JvmStatic
+    fun onXrHostExiting() {
+        main.post {
+            detachSurface()
+            nativeSurfaceReleased()
+            exitListener?.invoke()
+        }
     }
 
     // ---- native ------------------------------------------------------------------------------
 
     @JvmStatic private external fun nativeStart(activity: Activity, startPreset: Int, maxPreset: Int): Boolean
     @JvmStatic private external fun nativeStop(): Int
+    @JvmStatic private external fun nativeApplyBootPreset()
+    @JvmStatic private external fun nativeSurfaceReleased()
     @JvmStatic private external fun nativeSetGamepadConnected(connected: Boolean)
     @JvmStatic private external fun nativeGamepadActivity()
     @JvmStatic private external fun nativeSetModeLock(lock: Int)

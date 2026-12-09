@@ -127,8 +127,9 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
         NativeConfig.reloadGlobalConfig()
 
-        // Quest flavor: open the headset session. Settings it applies go on top of the config
-        // just loaded, and Lichii gets the headset surface before the game starts.
+        // Quest flavor: open the headset session so Lichii gets the headset surface before the
+        // game starts. The preset's emulator settings are applied later, by EmulationFragment,
+        // once the game's own configuration is loaded (see QuestBridge.applyBootPreset).
         QuestBridge.start(this)
 
         InputHandler.updateControllerData()
@@ -504,6 +505,11 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
     override fun onSensorChanged(event: SensorEvent) {
         if (!NativeLibrary.isRunning() || NativeLibrary.isPaused()) {
+            return
+        }
+        // In Touch (VR) mode the controllers supply player 1's motion. The headset's own sensors
+        // would fight them (head movement becoming gyro input), so ignore them.
+        if (QuestBridge.isVrMode) {
             return
         }
 

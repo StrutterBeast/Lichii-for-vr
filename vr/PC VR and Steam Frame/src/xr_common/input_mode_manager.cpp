@@ -7,7 +7,8 @@ ModeResult InputModeManager::Update(const ModeInputs& in) {
 
     if (!started_) {
         started_ = true;
-        mode_ = in.gamepad_connected ? PlayMode::Flat : PlayMode::VR;
+        // A mode lock set before the first update wins over the startup default.
+        if (!locked_) mode_ = in.gamepad_connected ? PlayMode::Flat : PlayMode::VR;
         last_switch_s_ = in.now_s;
         r.changed = true;
         r.reason = ModeReason::Startup;

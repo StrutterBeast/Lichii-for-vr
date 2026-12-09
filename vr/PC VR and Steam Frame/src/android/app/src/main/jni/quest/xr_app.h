@@ -15,6 +15,8 @@
 #include <openxr/openxr_platform.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 
 #include "emu_bridge.h"
 #include "input_mode_manager.h"
@@ -35,6 +37,8 @@ struct JavaCallbacks {
     jmethodID on_surface = nullptr;     // static void onXrSurface(Surface)
     jmethodID on_exit = nullptr;        // static void onExitRequested()
     jmethodID on_mode = nullptr;        // static void onModeChanged(int)  0 flat, 1 vr
+    jmethodID on_failed = nullptr;      // static void onXrInitFailed()
+    jmethodID on_exiting = nullptr;     // static void onXrHostExiting()
 };
 
 class XrApp {
@@ -50,6 +54,12 @@ public:
     void NotifyGamepadActivity() { gamepad_activity_ = true; }
     void SetModeLock(int lock) { pending_mode_lock_ = lock; }  // -1 auto, 0 flat, 1 vr
     int CurrentPreset() const { return current_preset_.load(); }
+
+    // Applies the current preset's emulator settings including internal resolution. Called (from
+    // any thread) once the game's own configuration is loaded, right before it boots.
+    void ApplyBootPreset() { ApplyPreset(static_cast<PresetId>(current_preset_.load()), true); }
+    // Java confirms Lichii no longer writes to the headset surface (see Run()).
+    void NotifySurfaceReleased();
 
 private:
     bool Init(JNIEnv* env);
@@ -112,6 +122,12 @@ private:
     std::atomic<int> current_preset_;
     bool pad_neutral_sent_ = true;
     double start_s_ = 0, last_s_ = 0;
+
+    std::mutex preset_mutex_;  // ApplyPreset writes Settings; boot (Java) and governor (XR) race
+    std::mutex surface_mutex_;
+    std::condition_variable surface_cv_;
+    bool surface_released_ = false;
+    std::atomic<bool> runtime_exit_{false};  // the XR runtime ended the session (not RequestExit)
 
     std::atomic<bool> exit_requested_{false};
     std::atomic<bool> gamepad_connected_{false};
